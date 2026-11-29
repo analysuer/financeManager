@@ -61,15 +61,32 @@ interface ImportPageProps {
   onNavigate: (page: NavPage) => void;
 }
 
+type BankSelection = 'AUTO' | BankCode;
+
 const BANK_PRESETS: Array<{ code: BankCode; label: string; color: string }> = [
+  { code: 'SLICE', label: 'Slice Bank (Slice SFB)', color: '#7c3aed' },
+  { code: 'BOI', label: 'Bank of India (BOI)', color: '#1d4ed8' },
   { code: 'HDFC', label: 'HDFC Bank', color: '#004c8f' },
   { code: 'SBI', label: 'State Bank of India (SBI)', color: '#2563eb' },
   { code: 'ICICI', label: 'ICICI Bank', color: '#ea580c' },
   { code: 'AXIS', label: 'Axis Bank', color: '#9f1239' },
   { code: 'KOTAK', label: 'Kotak Mahindra Bank', color: '#dc2626' },
   { code: 'PNB', label: 'Punjab National Bank (PNB)', color: '#b45309' },
-  { code: 'GENERIC', label: 'Generic / Other Bank (Custom Mapping)', color: '#059669' },
+  { code: 'GENERIC', label: 'Generic / Other Bank (Fallback)', color: '#059669' },
 ];
+
+function guessBankFromFilename(fileName: string): BankCode | undefined {
+  const upper = fileName.toUpperCase();
+  if (/\bSLICE\b|NESFB/.test(upper)) return 'SLICE';
+  if (/BANK[\s_-]*OF[\s_-]*INDIA|\bBOI\b|BKID/.test(upper)) return 'BOI';
+  if (/\bHDFC\b/.test(upper)) return 'HDFC';
+  if (/\bSBI\b|STATE[\s_-]*BANK/.test(upper)) return 'SBI';
+  if (/\bICICI\b/.test(upper)) return 'ICICI';
+  if (/\bAXIS\b/.test(upper)) return 'AXIS';
+  if (/\bKOTAK\b/.test(upper)) return 'KOTAK';
+  if (/\bPNB\b|PUNJAB[\s_-]*NATIONAL/.test(upper)) return 'PNB';
+  return undefined;
+}
 
 export function ImportPage({
   accounts,
@@ -89,7 +106,7 @@ export function ImportPage({
   const [step, setStep] = useState<'upload' | 'map' | 'preview' | 'done'>('upload');
   const [file, setFile] = useState<File | null>(null);
   const [fileType, setFileType] = useState<'csv' | 'xlsx' | 'xls' | 'pdf'>('csv');
-  const [bankPreset, setBankPreset] = useState<BankCode>('HDFC');
+  const [bankPreset, setBankPreset] = useState<BankSelection>('AUTO');
   const [selectedAccountId, setSelectedAccountId] = useState<string>(
     () => realAccounts[0]?.id || 'new'
   );
@@ -213,16 +230,11 @@ export function ImportPage({
     setPreviewRows([]);
     setPreviewFilter('all');
 
-    // Auto-detect bank preset from filename
-    const upperName = selectedFile.name.toUpperCase();
-    let guessedBank = bankPreset;
-    if (upperName.includes('HDFC')) guessedBank = 'HDFC';
-    else if (upperName.includes('SBI')) guessedBank = 'SBI';
-    else if (upperName.includes('ICICI')) guessedBank = 'ICICI';
-    else if (upperName.includes('AXIS')) guessedBank = 'AXIS';
-    else if (upperName.includes('KOTAK')) guessedBank = 'KOTAK';
-    else if (upperName.includes('PNB')) guessedBank = 'PNB';
-    setBankPreset(guessedBank);
+    // Use manual bank override if explicitly selected; otherwise let PDF content detection decide (filename is only a soft tiebreaker)
+    const filenameGuess = guessBankFromFilename(selectedFile.name);
+    const forceBankStrategy = bankPreset !== 'AUTO';
+    const pdfBankHint: BankCode | undefined = forceBankStrategy ? bankPreset : filenameGuess;
+    const tabularBankHint: BankCode = forceBankStrategy ? bankPreset : filenameGuess || 'GENERIC';
 
     setIsProcessing(true);
     try {
@@ -235,7 +247,7 @@ export function ImportPage({
           return;
         }
         setTabularData(data);
-        setMapping(inferColumnMapping(data.headers, guessedBank));
+        setMapping(inferColumnMapping(data.headers, tabularBankHint));
         setStep('map');
       } else if (ext === 'xlsx' || ext === 'xls') {
         const data = await parseExcelFile(selectedFile);
@@ -244,7 +256,7 @@ export function ImportPage({
           return;
         }
         setTabularData(data);
-        setMapping(inferColumnMapping(data.headers, guessedBank));
+        setMapping(inferColumnMapping(data.headers, tabularBankHint));
         setStep('map');
       } else if (ext === 'pdf') {
         const res = await parsePdfFile(
@@ -252,13 +264,11 @@ export function ImportPage({
           selectedAccountId,
           existingHashes,
           undefined,
-          guessedBank
+          pdfBankHint,
+          forceBankStrategy
         );
         setPdfResult(res);
         setExtractionDiagnostics(res.diagnostics);
-        if (res.diagnostics.detectedBank !== 'GENERIC') {
-          setBankPreset(res.diagnostics.detectedBank);
-        }
         if (res.parsedRows.length > 0) {
           setPreviewRows(enrichPreviewWithRules(res.parsedRows));
           setStep('preview');
@@ -278,9 +288,61 @@ export function ImportPage({
     }
   };
 
+  const handleReparsePdfWithBank = async (nextSelection: BankSelection) => {
+    setBankPreset(nextSelection);
+    if (!file || fileType !== 'pdf') return;
+
+    const forceBankStrategy = nextSelection !== 'AUTO';
+    const pdfBankHint: BankCode | undefined = forceBankStrategy
+      ? nextSelection
+      : guessBankFromFilename(file.name);
+
+    setIsProcessing(true);
+    try {
+      const existingHashes = await getExistingHashesForAccount(selectedAccountId);
+      const res = await parsePdfFile(
+        file,
+        selectedAccountId,
+        existingHashes,
+        pdfPassword.trim() || undefined,
+        pdfBankHint,
+        forceBankStrategy
+      );
+      setPdfResult(res);
+      setExtractionDiagnostics(res.diagnostics);
+      if (res.parsedRows.length > 0) {
+        setPreviewRows(enrichPreviewWithRules(res.parsedRows));
+        setPreviewFilter('all');
+        setStep('preview');
+        toast.success(
+          `Re-parsed PDF using ${res.diagnostics.detectedBank} strategy: ${res.diagnostics.validCount} valid transaction${
+            res.diagnostics.validCount === 1 ? '' : 's'
+          } extracted.`
+        );
+      } else {
+        setPreviewRows([]);
+        setStep('map');
+        toast.info(
+          `Re-parsed with ${
+            nextSelection === 'AUTO' ? 'Auto-Detect' : nextSelection
+          }: 0 structured transactions found.`
+        );
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to re-parse PDF.');
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
   const handleUnlockPdfWithPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!file || !pdfPassword.trim()) return;
+    const forceBankStrategy = bankPreset !== 'AUTO';
+    const pdfBankHint: BankCode | undefined = forceBankStrategy
+      ? bankPreset
+      : guessBankFromFilename(file.name);
+
     setIsProcessing(true);
     try {
       const existingHashes = await getExistingHashesForAccount(selectedAccountId);
@@ -289,13 +351,11 @@ export function ImportPage({
         selectedAccountId,
         existingHashes,
         pdfPassword.trim(),
-        bankPreset
+        pdfBankHint,
+        forceBankStrategy
       );
       setPdfResult(res);
       setExtractionDiagnostics(res.diagnostics);
-      if (res.diagnostics.detectedBank !== 'GENERIC') {
-        setBankPreset(res.diagnostics.detectedBank);
-      }
       if (res.parsedRows.length > 0) {
         setPreviewRows(enrichPreviewWithRules(res.parsedRows));
         setStep('preview');
@@ -324,11 +384,13 @@ export function ImportPage({
 
   const handleSheetChange = async (newSheet: string) => {
     if (!file) return;
+    const tabularHint: BankCode =
+      bankPreset !== 'AUTO' ? bankPreset : guessBankFromFilename(file.name) || 'GENERIC';
     setIsProcessing(true);
     try {
       const data = await parseExcelFile(file, newSheet);
       setTabularData(data);
-      setMapping(inferColumnMapping(data.headers, bankPreset));
+      setMapping(inferColumnMapping(data.headers, tabularHint));
     } catch {
       toast.error('Failed to read selected Excel sheet.');
     } finally {
@@ -338,6 +400,10 @@ export function ImportPage({
 
   const handleHeaderRowChange = (newHeaderIdx: number) => {
     if (!tabularData) return;
+    const tabularHint: BankCode =
+      bankPreset !== 'AUTO'
+        ? bankPreset
+        : (file ? guessBankFromFilename(file.name) : undefined) || 'GENERIC';
     const rebuilt = buildTabularDataAtHeaderRow(
       tabularData.rawMatrix,
       newHeaderIdx,
@@ -345,7 +411,7 @@ export function ImportPage({
       tabularData.selectedSheet
     );
     setTabularData(rebuilt);
-    setMapping(inferColumnMapping(rebuilt.headers, bankPreset));
+    setMapping(inferColumnMapping(rebuilt.headers, tabularHint));
   };
 
   const handleTargetAccountChangeInFlow = async (newAccId: string) => {
@@ -367,6 +433,11 @@ export function ImportPage({
       return;
     }
 
+    const tabularBankCode: BankCode =
+      bankPreset !== 'AUTO'
+        ? bankPreset
+        : (file ? guessBankFromFilename(file.name) : undefined) || 'GENERIC';
+
     const existingHashes = await getExistingHashesForAccount(selectedAccountId);
     const { rows: built, diagnostics } = buildPreviewRowsFromTabularWithDiagnostics({
       rows: tabularData.rows,
@@ -374,7 +445,7 @@ export function ImportPage({
       accountId: selectedAccountId,
       existingHashes,
       fileType: fileType === 'pdf' ? 'csv' : fileType,
-      bankPreset,
+      bankPreset: tabularBankCode,
     });
 
     setExtractionDiagnostics(diagnostics);
@@ -393,7 +464,12 @@ export function ImportPage({
 
   const handleRunLocalOcr = async () => {
     if (!file) return;
-    setOcrProgress({ active: true, status: 'Starting local OCR...', pct: 5 });
+    const forceBankStrategy = bankPreset !== 'AUTO';
+    const pdfBankHint: BankCode | undefined = forceBankStrategy
+      ? bankPreset
+      : guessBankFromFilename(file.name);
+
+    setOcrProgress({ active: true, status: 'Inspecting pages for OCR...', pct: 5 });
     try {
       const existingHashes = await getExistingHashesForAccount(selectedAccountId);
       const res = await runLocalPdfOcr(
@@ -404,7 +480,8 @@ export function ImportPage({
           setOcrProgress({ active: true, status, pct });
         },
         pdfPassword.trim() || undefined,
-        bankPreset
+        pdfBankHint,
+        forceBankStrategy
       );
       setPdfResult(res);
       setExtractionDiagnostics(res.diagnostics);
@@ -574,12 +651,18 @@ export function ImportPage({
         (a) => a.id === workingAccountId
       );
 
-      const presetObj = BANK_PRESETS.find((b) => b.code === bankPreset) || BANK_PRESETS[0];
+      const resolvedBankCode: BankCode =
+        bankPreset !== 'AUTO'
+          ? bankPreset
+          : extractionDiagnostics?.detectedBank || 'GENERIC';
+      const presetObj =
+        BANK_PRESETS.find((b) => b.code === resolvedBankCode) ||
+        BANK_PRESETS.find((b) => b.code === 'GENERIC')!;
 
       if (workingAccountId === 'new' || !targetAccount) {
         const createdAcc: BankAccount = {
           id: generateId('acc'),
-          bankCode: bankPreset,
+          bankCode: resolvedBankCode,
           bankName:
             presetObj.code === 'GENERIC'
               ? 'Custom Bank'
@@ -720,7 +803,7 @@ export function ImportPage({
           fileName: file?.name || 'statement',
           fileType,
           accountId: workingAccountId,
-          bankPreset,
+          bankPreset: resolvedBankCode,
           totalRows: previewRows.length,
           importedRows: txsToInsert.length,
           duplicateRows: duplicatesSkipped,
@@ -818,18 +901,22 @@ export function ImportPage({
             </CardHeader>
             <CardContent className="space-y-4">
               <div className="space-y-1.5">
-                <Label htmlFor="import-bank-preset">Bank Format Preset</Label>
+                <Label htmlFor="import-bank-preset">Bank / Parser Strategy</Label>
                 <SelectNative
                   id="import-bank-preset"
                   value={bankPreset}
-                  onChange={(e) => setBankPreset(e.target.value as BankCode)}
+                  onChange={(e) => setBankPreset(e.target.value as BankSelection)}
                 >
+                  <option value="AUTO">Auto-Detect Bank (Recommended)</option>
                   {BANK_PRESETS.map((b) => (
                     <option key={b.code} value={b.code}>
                       {b.label}
                     </option>
                   ))}
                 </SelectNative>
+                <p className="text-[11px] text-muted-foreground">
+                  Auto-Detect inspects statement headers &amp; structure (never defaults silently to HDFC). You can override the bank parser anytime.
+                </p>
               </div>
 
               <div className="space-y-1.5">
@@ -1166,25 +1253,59 @@ export function ImportPage({
               </div>
             )}
 
+            {/* Manual Parser Strategy Override on Step 2B */}
+            {!pdfResult.isPasswordProtected && (
+              <div className="flex flex-col gap-3 rounded-md border border-border bg-secondary/20 p-3.5 sm:flex-row sm:items-end sm:justify-between">
+                <div className="flex-1 space-y-1">
+                  <Label htmlFor="step2-parser-strategy" className="text-xs">
+                    Manual Bank / Parser Strategy Override
+                  </Label>
+                  <SelectNative
+                    id="step2-parser-strategy"
+                    value={bankPreset}
+                    onChange={(e) => handleReparsePdfWithBank(e.target.value as BankSelection)}
+                    disabled={isProcessing || ocrProgress.active}
+                    className="h-8 text-xs sm:max-w-xs"
+                  >
+                    <option value="AUTO">Auto-Detect Bank</option>
+                    {BANK_PRESETS.map((b) => (
+                      <option key={b.code} value={b.code}>
+                        {b.label}
+                      </option>
+                    ))}
+                  </SelectNative>
+                </div>
+                <div className="text-[11px] text-muted-foreground">
+                  Active parser: <span className="font-medium text-foreground">{pdfResult.diagnostics.strategyUsed}</span>
+                </div>
+              </div>
+            )}
+
             {/* Extraction Diagnostics Summary on 0-row PDF */}
             {pdfResult.diagnostics && !pdfResult.isPasswordProtected && (
-              <div className="grid grid-cols-2 divide-x divide-y divide-border rounded-md border border-border bg-secondary/20 text-xs sm:grid-cols-5 sm:divide-y-0">
+              <div className="grid grid-cols-2 divide-x divide-y divide-border rounded-md border border-border bg-secondary/20 text-xs sm:grid-cols-3 lg:grid-cols-6 lg:divide-y-0">
                 <div className="px-3 py-2">
                   <div className="text-[11px] text-muted-foreground">Pages Processed</div>
                   <div className="font-mono font-semibold tabular-nums text-foreground">
-                    {pdfResult.diagnostics.totalPages}
+                    {pdfResult.diagnostics.pagesProcessed} / {pdfResult.diagnostics.totalPages}
                   </div>
                 </div>
                 <div className="px-3 py-2">
-                  <div className="text-[11px] text-muted-foreground">Detected Strategy</div>
+                  <div className="text-[11px] text-muted-foreground">Raw Lines</div>
+                  <div className="font-mono font-semibold tabular-nums text-foreground">
+                    {pdfResult.diagnostics.rawLinesExtracted}
+                  </div>
+                </div>
+                <div className="px-3 py-2">
+                  <div className="text-[11px] text-muted-foreground">Detected Bank</div>
                   <div className="truncate font-medium text-foreground" title={pdfResult.diagnostics.strategyUsed}>
                     {pdfResult.diagnostics.detectedBank}
                   </div>
                 </div>
                 <div className="px-3 py-2">
-                  <div className="text-[11px] text-muted-foreground">Rows Detected</div>
+                  <div className="text-[11px] text-muted-foreground">Candidate / Parsed</div>
                   <div className="font-mono font-semibold tabular-nums text-foreground">
-                    {pdfResult.diagnostics.totalRowsDetected}
+                    {pdfResult.diagnostics.totalRowsDetected} / {pdfResult.diagnostics.successfullyParsed}
                   </div>
                 </div>
                 <div className="px-3 py-2">
@@ -1260,12 +1381,24 @@ export function ImportPage({
               <Button variant="outline" onClick={resetWizard} disabled={ocrProgress.active}>
                 Upload Another File (CSV / Excel Recommended)
               </Button>
-              {!pdfResult.isPasswordProtected && (
-                <Button onClick={handleRunLocalOcr} disabled={ocrProgress.active}>
-                  <ScanLine className="h-4 w-4" />
-                  {ocrProgress.active ? 'Running Local OCR...' : 'Run Local Browser OCR (Offline)'}
-                </Button>
-              )}
+              {!pdfResult.isPasswordProtected &&
+                (pdfResult.isScannedLikely || pdfResult.hasScannedPages) && (
+                  <Button onClick={handleRunLocalOcr} disabled={ocrProgress.active}>
+                    <ScanLine className="h-4 w-4" />
+                    {ocrProgress.active
+                      ? 'Running Local OCR...'
+                      : pdfResult.isScannedLikely
+                        ? 'Run Local Browser OCR (Scanned Pages)'
+                        : 'Run Hybrid OCR on Scanned Pages Only'}
+                  </Button>
+                )}
+              {!pdfResult.isPasswordProtected &&
+                !pdfResult.isScannedLikely &&
+                !pdfResult.hasScannedPages && (
+                  <div className="text-xs text-muted-foreground">
+                    Digital text already extracted ({pdfResult.extractedTextChars} chars) — OCR is skipped on readable PDFs to preserve accuracy.
+                  </div>
+                )}
             </div>
           </CardContent>
         </Card>
@@ -1284,6 +1417,24 @@ export function ImportPage({
               </CardDescription>
             </div>
             <div className="flex flex-wrap shrink-0 items-center gap-2">
+              {fileType === 'pdf' && (
+                <SelectNative
+                  value={bankPreset}
+                  onChange={(e) => handleReparsePdfWithBank(e.target.value as BankSelection)}
+                  className="h-8 w-44 text-xs"
+                  aria-label="PDF bank parser strategy"
+                  disabled={isProcessing || ocrProgress.active}
+                >
+                  <option value="AUTO">
+                    Parser: Auto ({extractionDiagnostics?.detectedBank || 'Detect'})
+                  </option>
+                  {BANK_PRESETS.map((b) => (
+                    <option key={b.code} value={b.code}>
+                      Parser: {b.code}
+                    </option>
+                  ))}
+                </SelectNative>
+              )}
               {realAccounts.length > 0 && (
                 <SelectNative
                   value={selectedAccountId}
@@ -1326,28 +1477,56 @@ export function ImportPage({
 
           <CardContent className="space-y-4">
             {pdfResult?.warning && (
-              <div className="rounded-md border border-amber-300/70 bg-amber-50/60 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
-                {pdfResult.warning}
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-300/70 bg-amber-50/60 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
+                <span>{pdfResult.warning}</span>
+                {pdfResult.hasScannedPages && !ocrProgress.active && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 px-2.5 text-[11px]"
+                    onClick={handleRunLocalOcr}
+                  >
+                    <ScanLine className="h-3.5 w-3.5" />
+                    OCR Scanned Pages Only
+                  </Button>
+                )}
               </div>
             )}
 
             {/* Extraction Diagnostics & Balance Reconciliation Strip */}
             {extractionDiagnostics && (
               <div className="rounded-md border border-border bg-secondary/20">
-                <div className="grid grid-cols-2 divide-x divide-y divide-border text-xs sm:grid-cols-3 lg:grid-cols-6 lg:divide-y-0">
+                <div className="grid grid-cols-2 divide-x divide-y divide-border text-xs sm:grid-cols-3 lg:grid-cols-7 lg:divide-y-0">
                   <div className="px-3 py-2">
                     <div className="text-[11px] text-muted-foreground">Strategy</div>
                     <div
                       className="truncate font-medium text-foreground"
                       title={extractionDiagnostics.strategyUsed}
                     >
-                      {extractionDiagnostics.detectedBank} · {extractionDiagnostics.totalPages}p
+                      {extractionDiagnostics.detectedBank}
+                      {extractionDiagnostics.extractionMethod === 'ocr' ||
+                      extractionDiagnostics.extractionMethod === 'hybrid_ocr'
+                        ? ` · OCR${
+                            extractionDiagnostics.ocrAverageConfidence !== undefined
+                              ? ` ${extractionDiagnostics.ocrAverageConfidence}%`
+                              : ''
+                          }`
+                        : ''}
+                    </div>
+                  </div>
+                  <div className="px-3 py-2">
+                    <div className="text-[11px] text-muted-foreground">Pages / Raw Lines</div>
+                    <div className="font-mono font-semibold tabular-nums text-foreground">
+                      {extractionDiagnostics.pagesProcessed}/{extractionDiagnostics.totalPages}p ·{' '}
+                      {extractionDiagnostics.rawLinesExtracted}L
                     </div>
                   </div>
                   <div className="px-3 py-2">
                     <div className="text-[11px] text-muted-foreground">Detected / Parsed</div>
                     <div className="font-mono font-semibold tabular-nums text-foreground">
-                      {extractionDiagnostics.totalRowsDetected} / {previewRows.length}
+                      {previewRows.length + extractionDiagnostics.unrecognizedRows.length} /{' '}
+                      {previewRows.length}
                     </div>
                   </div>
                   <div className="px-3 py-2">
@@ -1717,6 +1896,13 @@ export function ImportPage({
                             <span className="font-medium text-amber-600 dark:text-amber-400">
                               Duplicate (Skipped)
                             </span>
+                          ) : row.isUncertainOcr ? (
+                            <span
+                              className="font-mono font-medium tabular-nums text-amber-600 dark:text-amber-400"
+                              title="Low OCR confidence — verify date, narration, and amounts before selecting"
+                            >
+                              OCR {row.ocrConfidence ?? 0}% · Review
+                            </span>
                           ) : row.categoryConfidence === 'high' ? (
                             <span
                               className="font-mono tabular-nums text-emerald-600 dark:text-emerald-400"
@@ -1732,7 +1918,9 @@ export function ImportPage({
                               Valid · Review {row.confidenceScore ?? 62}%
                             </span>
                           ) : (
-                            <span className="text-muted-foreground">Valid</span>
+                            <span className="text-muted-foreground">
+                              Valid{row.ocrConfidence !== undefined ? ` · OCR ${row.ocrConfidence}%` : ''}
+                            </span>
                           )}
                         </td>
                       </tr>

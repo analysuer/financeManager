@@ -148,7 +148,7 @@ export function extractReferenceNo(raw: string): string | undefined {
   const patterns = [
     /\b(?:UTR|RRN|REF(?:\s*NO\.?)?)[:\s/-]*([A-Z0-9]{8,22})\b/i,
     /\b([A-Z]{4}[A-Z0-9]{12,18})\b/,
-    /\b(\d{12})\b/,
+    /\b(\d{12,22})\b/,
     /\b(?:CHQ|CHEQUE)(?:\s*NO\.?)?[:\s/#-]*(\d{5,9})\b/i,
   ];
   for (const regex of patterns) {
@@ -180,12 +180,25 @@ export function extractBeneficiary(raw: string): string {
 
   if (/^UPI-/i.test(cleaned)) {
     const parts = cleaned.split('-').map((p) => p.trim()).filter(Boolean);
-    if (parts.length >= 2) {
-      const candidate = parts[1];
-      if (candidate && !/^\d+$/.test(candidate)) {
-        return titleCaseClean(candidate);
-      }
+    const upiIgnore = new Set([
+      'UPI', 'DEBIT', 'CREDIT', 'DR', 'CR', 'P2A', 'P2M', 'IN', 'OUT',
+      'HDFC', 'SBI', 'SBIN', 'ICIC', 'ICICI', 'UTIB', 'AXIS', 'KKBK', 'KOTAK',
+      'PUNB', 'PNB', 'BKID', 'BKID0', 'BOI', 'BARB', 'CNRB', 'YESB', 'IDFB',
+      'NESF', 'SLICE', 'AIRP', 'PYTM',
+    ]);
+    for (let i = 1; i < parts.length; i++) {
+      const candidate = parts[i];
+      if (!candidate) continue;
+      if (upiIgnore.has(candidate.toUpperCase())) continue;
+      if (/^\d{6,}$/.test(candidate)) continue;
+      if (/^[A-Z]{4}0[A-Z0-9]{0,6}$/i.test(candidate)) continue;
+      if (candidate.includes('@')) continue;
+      return titleCaseClean(candidate);
     }
+  }
+
+  if (/^INTEREST\s+(?:CR\.?|CREDIT|PAID)/i.test(cleaned)) {
+    return 'Interest Credit';
   }
 
   if (cleaned.includes('/')) {

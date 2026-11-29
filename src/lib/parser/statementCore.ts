@@ -13,6 +13,8 @@ import {
   detectChronologicalOrder,
   detectPerPageColumnGeometry,
   extractAmountMatchesFromText,
+  isUsableOcrLine,
+  normalizeOcrLineText,
   parsePdfStatementWithStrategies,
   reconstructPdfPositionedLines,
   type BankPdfStrategy,
@@ -30,6 +32,8 @@ export {
   detectChronologicalOrder,
   detectPerPageColumnGeometry,
   extractAmountMatchesFromText,
+  isUsableOcrLine,
+  normalizeOcrLineText,
   parsePdfStatementWithStrategies,
   reconstructPdfPositionedLines,
 };
@@ -67,6 +71,8 @@ export interface PdfExtractionResult {
   pageCount: number;
   extractedTextChars: number;
   isScannedLikely: boolean;
+  hasScannedPages?: boolean;
+  scannedPageNumbers?: number[];
   isPasswordProtected?: boolean;
   rawLines: string[];
   parsedRows: ParsedRowPreview[];
@@ -175,8 +181,8 @@ export function parseFlexibleDate(input: unknown): string | null {
     return null;
   }
 
-  // 3. DD MMM YYYY, DD-MMM-YY, DD MMMM YYYY, DDMMMYYYY (e.g. 01 Nov 2026, 14-October-2026, 05Nov26)
-  m = raw.match(/^(\d{1,2})[\s,/-]*([A-Za-z]{3,9})[\s,/-]*(\d{2,4})(?:\s+.*)?$/);
+  // 3. DD MMM YYYY, DD-MMM-YY, DD MMM '26, DD MMMM YYYY, DDMMMYYYY (e.g. 01 Sep '26, 01 Nov 2026, 14-October-2026, 05Nov26)
+  m = raw.match(/^(\d{1,2})[\s,/-]*([A-Za-z]{3,9})[\s,/-]*(?:['’]\s*)?(\d{2,4})(?:\s+.*)?$/);
   if (m) {
     const d = Number(m[1]);
     const mo = MONTHS_MAP[m[2].toLowerCase()];
@@ -185,8 +191,8 @@ export function parseFlexibleDate(input: unknown): string | null {
     if (mo) return formatYmd(y, mo, d);
   }
 
-  // 4. MMM DD, YYYY or MMMM DD YYYY (e.g. Nov 14, 2026)
-  m = raw.match(/^([A-Za-z]{3,9})[\s-]+(\d{1,2}),?[\s-]+(\d{2,4})(?:\s+.*)?$/);
+  // 4. MMM DD, YYYY or MMMM DD '26 (e.g. Nov 14, 2026)
+  m = raw.match(/^([A-Za-z]{3,9})[\s-]+(\d{1,2}),?[\s-]+(?:['’]\s*)?(\d{2,4})(?:\s+.*)?$/);
   if (m) {
     const mo = MONTHS_MAP[m[1].toLowerCase()];
     const d = Number(m[2]);
@@ -209,6 +215,7 @@ export function parseAmountValue(input: unknown): number {
   }
 
   const cleaned = raw
+    .replace(/[−]/g, '-')
     .replace(/(?:^|\b)(?:INR\.?|RS\.?|USD)\s*/gi, '')
     .replace(/[₹$,\s()]/g, '')
     .replace(/^(?:CR|DR)/i, '')
@@ -226,16 +233,20 @@ export function parseSignedAmount(input: unknown): number {
     return Number.isFinite(input) ? Math.round(input * 100) / 100 : 0;
   }
   if (input === null || input === undefined) return 0;
-  const raw = String(input).trim();
+  const raw = String(input).trim().replace(/[−]/g, '-');
   if (!raw || /^[-–—]+$/.test(raw)) return 0;
 
   const isNegative =
     raw.startsWith('-') ||
+    /^[₹$]\s*-/.test(raw) ||
+    /^(?:INR|RS)\.?\s*-/i.test(raw) ||
     /^\(.*\)$/.test(raw) ||
     /(?:^|\s|\d)DR$/i.test(raw) ||
     /^DR(?:\s|\d)/i.test(raw);
   const isPositive =
     raw.startsWith('+') ||
+    /^[₹$]\s*\+/.test(raw) ||
+    /^(?:INR|RS)\.?\s*\+/i.test(raw) ||
     /(?:^|\s|\d)CR$/i.test(raw) ||
     /^CR(?:\s|\d)/i.test(raw);
 
@@ -754,11 +765,14 @@ export function buildPreviewRowsFromTabularWithDiagnostics(params: {
 
   const diagnostics: ExtractionDiagnostics = {
     fileType,
+    extractionMethod: 'tabular',
     detectedBank: bankPreset,
     strategyUsed: `${fileType.toUpperCase()} Column Mapping (${
       mapping.amountCol >= 0 ? 'Combined Amount' : 'Separate Debit/Credit'
     })`,
     totalPages: 1,
+    pagesProcessed: 1,
+    rawLinesExtracted: rows.length,
     totalRowsDetected: previews.length + unrecognizedRows.length,
     successfullyParsed: previews.length,
     validCount,
@@ -792,14 +806,26 @@ export function parsePdfPositionedLines(
   accountId: string,
   existingHashes: Set<string>,
   bankHint?: BankCode,
-  pageCount?: number
+  pageCount?: number,
+  options?: {
+    forceBankStrategy?: boolean;
+    pagesProcessed?: number;
+    extractionMethod?: 'digital_text' | 'hybrid_ocr' | 'ocr';
+    ocrPagesProcessed?: number;
+    ocrAverageConfidence?: number;
+  }
 ): PdfParseDetailedResult {
   return parsePdfStatementWithStrategies({
     lines,
     accountId,
     existingHashes,
     bankHint,
+    forceBankStrategy: options?.forceBankStrategy,
     pageCount,
+    pagesProcessed: options?.pagesProcessed,
+    extractionMethod: options?.extractionMethod,
+    ocrPagesProcessed: options?.ocrPagesProcessed,
+    ocrAverageConfidence: options?.ocrAverageConfidence,
   });
 }
 

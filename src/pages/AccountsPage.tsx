@@ -30,6 +30,8 @@ const INDIAN_BANKS: Array<{ code: BankCode; name: string; color: string }> = [
   { code: 'AXIS', name: 'Axis Bank', color: '#9f1239' },
   { code: 'KOTAK', name: 'Kotak Mahindra Bank', color: '#dc2626' },
   { code: 'PNB', name: 'Punjab National Bank', color: '#b45309' },
+  { code: 'SLICE', name: 'Slice Small Finance Bank', color: '#7c3aed' },
+  { code: 'BOI', name: 'Bank of India (BOI)', color: '#0284c7' },
   { code: 'GENERIC', name: 'Other Bank', color: '#059669' },
 ];
 

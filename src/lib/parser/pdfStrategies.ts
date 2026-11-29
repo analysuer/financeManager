@@ -28,6 +28,7 @@ export interface PdfPositionedLine {
   pageNum: number;
   text: string;
   items: PdfPositionedItem[];
+  ocrConfidence?: number;
 }
 
 export interface PdfColumnGeometry {
@@ -54,6 +55,7 @@ export interface BankPdfStrategy {
   allowLeadingSerialOrId: boolean;
   hasTrailingBranchColumn: boolean;
   defaultCombinedAmount: boolean;
+  signedCurrencyAmountMode?: boolean;
 }
 
 const BANK_STRATEGIES: Record<BankCode, BankPdfStrategy> = {
@@ -99,6 +101,21 @@ const BANK_STRATEGIES: Record<BankCode, BankPdfStrategy> = {
     hasTrailingBranchColumn: false,
     defaultCombinedAmount: false,
   },
+  SLICE: {
+    bankCode: 'SLICE',
+    name: 'Slice Bank (Signed ₹ Amount & Apostrophe Date Strategy)',
+    allowLeadingSerialOrId: false,
+    hasTrailingBranchColumn: false,
+    defaultCombinedAmount: true,
+    signedCurrencyAmountMode: true,
+  },
+  BOI: {
+    bankCode: 'BOI',
+    name: 'Bank of India (BOI Multi-Layout Strategy)',
+    allowLeadingSerialOrId: true,
+    hasTrailingBranchColumn: false,
+    defaultCombinedAmount: false,
+  },
   GENERIC: {
     bankCode: 'GENERIC',
     name: 'Generic Multi-Layout Fallback Strategy',
@@ -140,7 +157,11 @@ function formatYmd(year: number, month: number, day: number): string | null {
 }
 
 function parseDateToken(rawInput: string): string | null {
-  const raw = rawInput.trim().replace(/^['"]+|['"]+$/g, '').trim();
+  const raw = rawInput
+    .trim()
+    .replace(/[’‘`]/g, "'")
+    .replace(/^['"]+|['"]+$/g, '')
+    .trim();
   if (!raw) return null;
 
   // 1. ISO YYYY-MM-DD or YYYY/MM/DD or YYYY.MM.DD (with optional time)
@@ -166,8 +187,8 @@ function parseDateToken(rawInput: string): string | null {
     return null;
   }
 
-  // 3. DD MMM YYYY, DD-MMM-YY, DDMMMYYYY, DD MMM, YYYY
-  m = raw.match(/^(\d{1,2})[\s,/-]*([A-Za-z]{3,9}),?[\s/-]*(\d{2,4})(?:\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)?$/i);
+  // 3. DD MMM YYYY, DD-MMM-YY, DDMMMYYYY, DD MMM, YYYY, DD MMM '26 (Slice Bank)
+  m = raw.match(/^(\d{1,2})[\s,/-]*([A-Za-z]{3,9}),?[\s/'-]*(\d{2,4})(?:\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)?$/i);
   if (m) {
     const d = Number(m[1]);
     const mo = MONTHS_MAP[m[2].toLowerCase()];
@@ -176,8 +197,8 @@ function parseDateToken(rawInput: string): string | null {
     if (mo) return formatYmd(y, mo, d);
   }
 
-  // 4. MMM DD, YYYY or MMMM DD YYYY
-  m = raw.match(/^([A-Za-z]{3,9})[\s-]+(\d{1,2}),?[\s-]+(\d{2,4})(?:\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)?$/i);
+  // 4. MMM DD, YYYY or MMMM DD YYYY or MMM DD '26
+  m = raw.match(/^([A-Za-z]{3,9})[\s-]+(\d{1,2}),?[\s'-]+(\d{2,4})(?:\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)?$/i);
   if (m) {
     const mo = MONTHS_MAP[m[1].toLowerCase()];
     const d = Number(m[2]);
@@ -287,15 +308,29 @@ export function reconstructPdfPositionedLines(
         const gap = raw.x - (prev.x + prev.width);
 
         const prevEndsWithDecimalAmount = /\d\.\d{1,2}(?:\s*(?:CR|DR))?$/i.test(prev.str);
-        const nextStartsWithNumber = /^[₹$+-]?\(?\d/.test(pieceStr);
-        const areAdjacentDistinctAmounts = prevEndsWithDecimalAmount && nextStartsWithNumber;
+        const prevEndsWithCurrencyAmount = /[₹$]\s*(?:\d{1,3}(?:,\d{2,3})+|\d+)(?:\.\d{1,2})?$/i.test(prev.str);
+        const nextStartsWithNumber = /^[₹$+-]?\(?\d/.test(pieceStr) || /^[+-]\s*[₹$]/.test(pieceStr);
+        const areAdjacentDistinctAmounts =
+          (prevEndsWithDecimalAmount || prevEndsWithCurrencyAmount) && nextStartsWithNumber;
+
+        // Avoid fusing a standalone leading date directly into narration text without a space
+        const prevIsCompleteDate =
+          /^\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}$/.test(prev.str) && /^[A-Za-z]/.test(pieceStr);
+
+        // Glue split currency/numeric fragments (e.g. "-" + "₹" + "2,000", "12," + "345.00", "450" + ".00")
+        const isSplitNumericFragment =
+          !areAdjacentDistinctAmounts &&
+          gap <= prevH * 0.65 &&
+          ((/^[+-]$/.test(prev.str) && /^[₹$\d]/.test(pieceStr)) ||
+            (/[₹$,.]$/.test(prev.str) && /^\d/.test(pieceStr)) ||
+            (/\d$/.test(prev.str) && /^[.,]\d/.test(pieceStr)));
 
         // Tiny kerning / split-token gap: concatenate directly without space
-        if (gap <= prevH * 0.24 && !areAdjacentDistinctAmounts) {
+        if ((isSplitNumericFragment || gap <= prevH * 0.24) && !areAdjacentDistinctAmounts && !prevIsCompleteDate) {
           prev.str = `${prev.str}${pieceStr}`;
           prev.width = Math.max(prev.width, raw.x + w - prev.x);
         } else if (gap <= prevH * 0.55 && !areAdjacentDistinctAmounts) {
-          // Normal single space within the same table cell (e.g. "05 Nov 2026", "1,250.00 Cr", "Withdrawal Amt.")
+          // Normal single space within the same table cell (e.g. "01 Sep '26", "1,250.00 Cr", "Withdrawal Amt.")
           prev.str = `${prev.str} ${pieceStr}`;
           prev.width = Math.max(prev.width, raw.x + w - prev.x);
         } else {
@@ -323,17 +358,85 @@ export function reconstructPdfPositionedLines(
   return allLines;
 }
 
+const MONTH_NAME_ALT =
+  '(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)';
+
+const DATE_CORE_SRC =
+  `(?:\\d{4}[-/.]\\d{1,2}[-/.]\\d{1,2}|\\d{1,2}[-/.]\\d{1,2}[-/.]\\d{2,4}|\\d{1,2}[\\s,/-]*${MONTH_NAME_ALT},?[\\s/'’‘-]*\\d{2,4}|${MONTH_NAME_ALT}[\\s-]+\\d{1,2},?[\\s'’‘-]+\\d{2,4})`;
+
+const TIME_SUFFIX_SRC = `(?:\\s+\\d{1,2}:\\d{2}(?::\\d{2})?(?:\\s*[AP]M)?)?`;
+
+const DATE_AT_START_REGEX = new RegExp(`^(${DATE_CORE_SRC}${TIME_SUFFIX_SRC})(?=$|\\s|[,;|])`, 'i');
+
+const SERIAL_AND_DATE_START_REGEX = new RegExp(
+  `^(?:(#?\\d{1,5}\\.?|[A-Z]{1,4}\\d{2,12}|TRF|CSH|CLG)\\s+)(${DATE_CORE_SRC}${TIME_SUFFIX_SRC})(?=$|\\s|[,;|])`,
+  'i'
+);
+
+// Partial date wrapped across 2 lines: e.g. "05 Nov" or "05/11/" on line 1 and "2026" on line 2
+const PARTIAL_DATE_PREFIX_REGEX = new RegExp(
+  `^(?:(\\d{1,5}\\.?)\\s+)?(\\d{1,2}[\\s/-]+${MONTH_NAME_ALT}|\\d{1,2}[-/.]\\d{1,2}[-/.])(?=\\s|$)`,
+  'i'
+);
+const YEAR_ONLY_PREFIX_REGEX = /^(['’‘]?(?:19|20)?\d{2})(?=\s|$)/;
+
+const SLICE_SIGNATURE_LINE_REGEX = new RegExp(
+  `^\\d{1,2}\\s+${MONTH_NAME_ALT}\\s+['’‘]\\d{2}\\b.*₹`,
+  'i'
+);
+
 /**
- * Detects which bank issued a PDF statement by inspecting headers, footers, IFSC prefixes,
- * and distinctive table header patterns across the document.
+ * Detects which bank issued a PDF statement strictly from document header/footer/metadata lines
+ * (excluding transaction narration lines so beneficiary bank names/IFSCs like "Abhigyan Gupta-SBI"
+ * or "RAJAT SONI-BKID0" or "HDFC0000240" never misclassify the issuing bank), plus structural
+ * statement signatures. Never silently defaults unknown statements to HDFC.
  */
 export function detectBankFromPdfLines(
   lines: PdfPositionedLine[],
-  hint?: BankCode
+  hint?: BankCode,
+  forceBankStrategy = false
 ): BankPdfStrategy {
-  const sampleText = lines
-    .slice(0, 120)
-    .concat(lines.slice(-40))
+  if (forceBankStrategy && hint && BANK_STRATEGIES[hint]) {
+    return BANK_STRATEGIES[hint];
+  }
+
+  // Collect ONLY non-transaction metadata/header/footer lines so counterparty IFSCs inside
+  // transaction narrations never pollute bank detection.
+  const firstTxIdx = lines.findIndex((l) => {
+    const t = l.text.trim();
+    return DATE_AT_START_REGEX.test(t) || SERIAL_AND_DATE_START_REGEX.test(t);
+  });
+
+  const headerLines = (
+    firstTxIdx > 0
+      ? lines.slice(0, Math.min(firstTxIdx, 45))
+      : lines.slice(0, 35)
+  ).filter((l) => {
+    const t = l.text.trim();
+    return !DATE_AT_START_REGEX.test(t) && !SERIAL_AND_DATE_START_REGEX.test(t);
+  });
+
+  const perPageTopLines: PdfPositionedLine[] = [];
+  const seenPerPage = new Map<number, number>();
+  for (const line of lines) {
+    const count = seenPerPage.get(line.pageNum) || 0;
+    if (count < 5) {
+      seenPerPage.set(line.pageNum, count + 1);
+      const t = line.text.trim();
+      if (!DATE_AT_START_REGEX.test(t) && !SERIAL_AND_DATE_START_REGEX.test(t)) {
+        perPageTopLines.push(line);
+      }
+    }
+  }
+
+  const tailLines = lines
+    .slice(-25)
+    .filter((l) => {
+      const t = l.text.trim();
+      return !DATE_AT_START_REGEX.test(t) && !SERIAL_AND_DATE_START_REGEX.test(t);
+    });
+
+  const metaText = [...headerLines, ...perPageTopLines, ...tailLines]
     .map((l) => l.text)
     .join('\n')
     .toUpperCase();
@@ -345,39 +448,58 @@ export function detectBankFromPdfLines(
     AXIS: 0,
     KOTAK: 0,
     PNB: 0,
+    SLICE: 0,
+    BOI: 0,
     GENERIC: 0,
   };
 
-  if (/HDFC\s+BANK|HDFC0\d{6}|WITHDRAWAL\s+AMT\.?.*DEPOSIT\s+AMT\.?.*CLOSING\s+BALANCE/.test(sampleText)) {
-    scores.HDFC += 5;
+  // Strong bank identity matches (strictly in document header/footer/metadata)
+  if (/SLICE\s+SMALL\s+FINANCE|NORTH\s+EAST\s+SMALL\s+FINANCE|SLICE\s+ACCOUNT|SLICE\s+SAVINGS|SLICE\s+BANK|SLICEPAY|NESF0\d{6}|GARAGEPRENEURS|SLICEIT\.COM/.test(metaText)) {
+    scores.SLICE += 6;
   }
-  if (/STATE\s+BANK\s+OF\s+INDIA|SBIN0\d{6}|TXN\s+DATE.*VALUE\s+DATE.*DESCRIPTION.*REF\s+NO/.test(sampleText)) {
-    scores.SBI += 5;
+  if (/(?<!STATE\s+)(?<!UNION\s+)(?<!CENTRAL\s+)(?<!RESERVE\s+)(?<!UNITED\s+)BANK\s+OF\s+INDIA|BKID0\d{6}|STAR\s+CONNECT|BOI\s+MOBILE|BOI\s+STAR|BANKOFINDIA\.CO\.IN/.test(metaText)) {
+    scores.BOI += 6;
   }
-  if (/ICICI\s+BANK|ICIC0\d{6}|S\.?\s*NO\.?.*VALUE\s+DATE.*TRANSACTION\s+DATE.*TRANSACTION\s+REMARKS/.test(sampleText)) {
-    scores.ICICI += 5;
+  if (/HDFC\s+BANK|HDFC0\d{6}|HDFCBANK\.COM|WITHDRAWAL\s+AMT\.?.*DEPOSIT\s+AMT\.?.*CLOSING\s+BALANCE/.test(metaText)) {
+    scores.HDFC += 6;
   }
-  if (/AXIS\s+BANK|UTIB0\d{6}|TRAN\s+DATE.*CHQ\s*NO.*PARTICULARS.*INIT\.?\s*BR/.test(sampleText)) {
-    scores.AXIS += 5;
+  if (/STATE\s+BANK\s+OF\s+INDIA|SBIN0\d{6}|ONLINESBI|TXN\s+DATE.*VALUE\s+DATE.*DESCRIPTION.*REF\s+NO/.test(metaText)) {
+    scores.SBI += 6;
   }
-  if (/KOTAK\s+MAHINDRA|KKBK0\d{6}|WITHDRAWAL\s*\(DR\)\s*\/\s*DEPOSIT\s*\(CR\)/.test(sampleText)) {
-    scores.KOTAK += 5;
+  if (/ICICI\s+BANK|ICIC0\d{6}|ICICIBANK\.COM|S\.?\s*NO\.?.*VALUE\s+DATE.*TRANSACTION\s+DATE.*TRANSACTION\s+REMARKS/.test(metaText)) {
+    scores.ICICI += 6;
   }
-  if (/PUNJAB\s+NATIONAL\s+BANK|PUNB0\d{6}|INSTRUMENT\s+ID.*PARTICULARS/.test(sampleText)) {
-    scores.PNB += 5;
+  if (/AXIS\s+BANK|UTIB0\d{6}|AXISBANK\.COM|TRAN\s+DATE.*CHQ\s*NO.*PARTICULARS.*INIT\.?\s*BR/.test(metaText)) {
+    scores.AXIS += 6;
+  }
+  if (/KOTAK\s+MAHINDRA|KKBK0\d{6}|KOTAK\.COM|WITHDRAWAL\s*\(DR\)\s*\/\s*DEPOSIT\s*\(CR\)/.test(metaText)) {
+    scores.KOTAK += 6;
+  }
+  if (/PUNJAB\s+NATIONAL\s+BANK|PUNB0\d{6}|PNBINDIA|INSTRUMENT\s+ID.*PARTICULARS/.test(metaText)) {
+    scores.PNB += 6;
   }
 
-  // Secondary softer signals
-  if (/\bHDFC\b/.test(sampleText)) scores.HDFC += 1;
-  if (/\bSBI\b/.test(sampleText)) scores.SBI += 1;
-  if (/\bICICI\b/.test(sampleText)) scores.ICICI += 1;
-  if (/\bAXIS\b/.test(sampleText)) scores.AXIS += 1;
-  if (/\bKOTAK\b/.test(sampleText)) scores.KOTAK += 1;
-  if (/\bPNB\b/.test(sampleText)) scores.PNB += 1;
+  // Structural Slice Bank signature: lines like "01 Sep '26 ... ₹..." or "-₹2,000 ₹9.12"
+  const sliceLineMatches = lines.slice(0, 120).filter((l) => SLICE_SIGNATURE_LINE_REGEX.test(l.text.trim())).length;
+  if (sliceLineMatches >= 2) {
+    scores.SLICE += 6;
+  } else if (sliceLineMatches === 1) {
+    scores.SLICE += 3;
+  }
+
+  // Secondary softer signals (still strictly in metadata/headers, never transaction rows)
+  if (/\bSLICE\b/.test(metaText)) scores.SLICE += 2;
+  if (/\bBOI\b/.test(metaText)) scores.BOI += 2;
+  if (/\bHDFC\b/.test(metaText)) scores.HDFC += 1;
+  if (/\bSBI\b/.test(metaText)) scores.SBI += 1;
+  if (/\bICICI\b/.test(metaText)) scores.ICICI += 1;
+  if (/\bAXIS\b/.test(metaText)) scores.AXIS += 1;
+  if (/\bKOTAK\b/.test(metaText)) scores.KOTAK += 1;
+  if (/\bPNB\b/.test(metaText)) scores.PNB += 1;
 
   let bestBank: BankCode = 'GENERIC';
   let bestScore = 0;
-  for (const code of ['HDFC', 'SBI', 'ICICI', 'AXIS', 'KOTAK', 'PNB'] as BankCode[]) {
+  for (const code of ['SLICE', 'BOI', 'HDFC', 'SBI', 'ICICI', 'AXIS', 'KOTAK', 'PNB'] as BankCode[]) {
     if (scores[code] > bestScore) {
       bestScore = scores[code];
       bestBank = code;
@@ -388,37 +510,23 @@ export function detectBankFromPdfLines(
     return BANK_STRATEGIES[bestBank];
   }
 
-  if (hint && hint !== 'GENERIC') {
+  if (hint && hint !== 'GENERIC' && BANK_STRATEGIES[hint]) {
     return BANK_STRATEGIES[hint];
   }
 
   return BANK_STRATEGIES.GENERIC;
 }
 
-const MONTH_NAME_ALT =
-  '(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)';
-
-const DATE_CORE_SRC =
-  `(?:\\d{4}[-/.]\\d{1,2}[-/.]\\d{1,2}|\\d{1,2}[-/.]\\d{1,2}[-/.]\\d{2,4}|\\d{1,2}[\\s,/-]*${MONTH_NAME_ALT},?[\\s/-]*\\d{2,4}|${MONTH_NAME_ALT}[\\s-]+\\d{1,2},?[\\s-]+\\d{2,4})`;
-
-const TIME_SUFFIX_SRC = `(?:\\s+\\d{1,2}:\\d{2}(?::\\d{2})?(?:\\s*[AP]M)?)?`;
-
-const DATE_AT_START_REGEX = new RegExp(`^(${DATE_CORE_SRC}${TIME_SUFFIX_SRC})(?=$|\\s|[,;|])`, 'i');
-
-const SERIAL_AND_DATE_START_REGEX = new RegExp(
-  `^(?:(\\d{1,5}|[A-Z]{1,4}\\d{3,12})\\s+)(${DATE_CORE_SRC}${TIME_SUFFIX_SRC})(?=$|\\s|[,;|])`,
-  'i'
-);
-
-// Partial date wrapped across 2 lines: e.g. "05 Nov" or "05/11/" on line 1 and "2026" on line 2
-const PARTIAL_DATE_PREFIX_REGEX = new RegExp(
-  `^(?:(\\d{1,5})\\s+)?(\\d{1,2}[\\s/-]+${MONTH_NAME_ALT}|\\d{1,2}[-/.]\\d{1,2}[-/.])(?=\\s|$)`,
-  'i'
-);
-const YEAR_ONLY_PREFIX_REGEX = /^((?:19|20)\d{2})(?=\s|$)/;
+// Matches EITHER:
+// 1. Explicit currency-prefixed amounts with optional decimals: -₹2,000, ₹1,400, ₹0.29, ₹1,67,410.80, +₹500, Rs. 1,200, INR 5,000
+// 2. Standard decimal amounts: 1,23,456.78, 450.00, -450.00, (1,550.00), 1,250.00(Dr), 54,050.00 Cr.
+const CURRENCY_AMOUNT_ALT =
+  `[+-]?\\s*\\(?(?:(?:INR\\.?|RS\\.?)\\s*|[₹$]\\s*)[+-]?(?:\\d{1,3}(?:,\\d{2,3})+|\\d+)(?:\\.\\d{1,2})?\\)?(?:\\s*(?:\\(?CR\\.?\\)?|\\(?DR\\.?\\)?|[+-]))?`;
+const DECIMAL_AMOUNT_ALT =
+  `(?:(?:CR\\.?|DR\\.?)\\s*)?[+-]?\\(?(?:\\d{1,3}(?:,\\d{2,3})+|\\d+)\\.\\d{1,2}\\)?(?:\\s*(?:\\(?CR\\.?\\)?|\\(?DR\\.?\\)?|[+-]))?`;
 
 const AMOUNT_REGEX_SRC =
-  `(?:^|[\\s|/:])((?:(?:INR\\.?|RS\\.?)\\s*)?(?:(?:CR\\.?|DR\\.?)\\s*)?[₹$]?[+-]?\\(?(?:\\d{1,3}(?:,\\d{2,3})+|\\d+)\\.\\d{1,2}\\)?(?:\\s*(?:\\(?CR\\.?\\)?|\\(?DR\\.?\\)?|[+-]))?)(?=$|[\\s,;:|/])`;
+  `(?:^|[\\s|/:])((?:${CURRENCY_AMOUNT_ALT})|(?:${DECIMAL_AMOUNT_ALT}))(?=$|[\\s,;:|/])`;
 
 export interface ExtractedAmountToken {
   raw: string;
@@ -431,6 +539,7 @@ export interface ExtractedAmountToken {
   isDr: boolean;
   isNegative: boolean;
   isPositive: boolean;
+  hasExplicitCurrency?: boolean;
 }
 
 function classifyTokenDirection(token: string): {
@@ -438,16 +547,22 @@ function classifyTokenDirection(token: string): {
   isDr: boolean;
   isNegative: boolean;
   isPositive: boolean;
+  hasExplicitCurrency: boolean;
 } {
   const t = token.trim();
   const isCr = /(?:^|\s|\d|\()CR\.?\)?$/i.test(t) || /^CR\.?(?:\s|\d)/i.test(t);
   const isDr = /(?:^|\s|\d|\()DR\.?\)?$/i.test(t) || /^DR\.?(?:\s|\d)/i.test(t);
   const isNegative =
-    /^(?:(?:INR\.?|RS\.?)\s*)?[₹$]?-/.test(t) ||
+    /^-/.test(t) ||
+    /^(?:(?:INR\.?|RS\.?)\s*)?[₹$]\s*-/.test(t) ||
     /-$/.test(t) ||
     (/^\(.*\)$/.test(t) && !isCr && !isDr);
-  const isPositive = /^(?:(?:INR\.?|RS\.?)\s*)?[₹$]?\+/.test(t) || /\+$/.test(t);
-  return { isCr, isDr, isNegative, isPositive };
+  const isPositive =
+    /^\+/.test(t) ||
+    /^(?:(?:INR\.?|RS\.?)\s*)?[₹$]\s*\+/.test(t) ||
+    /\+$/.test(t);
+  const hasExplicitCurrency = /(?:₹|\$|\bINR\.?|\bRS\.?)/i.test(t);
+  return { isCr, isDr, isNegative, isPositive, hasExplicitCurrency };
 }
 
 export function extractAmountMatchesFromText(text: string): ExtractedAmountToken[] {
@@ -457,11 +572,11 @@ export function extractAmountMatchesFromText(text: string): ExtractedAmountToken
 
   while ((m = regex.exec(text)) !== null) {
     const token = m[1].trim();
-    // Skip things like version numbers or dates mistakenly caught (e.g. 05.11.2026 won't match because of trailing boundary,
-    // and ensure there is no second decimal point)
-    if ((token.match(/\./g) || []).length > 2) continue;
+    // Skip things like dotted dates mistakenly caught (ensure at most 1 decimal point beyond "Rs."/"Cr."/"Dr.")
+    const numericPart = token.replace(/(?:INR\.?|RS\.?|CR\.?|DR\.?)/gi, '');
+    if ((numericPart.match(/\./g) || []).length > 1) continue;
     const val = parseAbsoluteAmount(token);
-    const { isCr, isDr, isNegative, isPositive } = classifyTokenDirection(token);
+    const { isCr, isDr, isNegative, isPositive, hasExplicitCurrency } = classifyTokenDirection(token);
 
     // Check if immediately followed in text by a standalone DR / CR / (Dr) / (Cr) marker
     const afterStart = m.index + m[0].length;
@@ -483,6 +598,7 @@ export function extractAmountMatchesFromText(text: string): ExtractedAmountToken
       isDr: finalDr,
       isNegative,
       isPositive,
+      hasExplicitCurrency,
     });
   }
 
@@ -507,15 +623,21 @@ function classifyColumnHeaderItem(
   const t = rawText.toLowerCase().replace(/\s+/g, ' ').trim();
   if (!t || t.length > 48) return null;
 
-  if (/^(s\.?\s*no\.?|sr\.?\s*no\.?|sl\.?\s*no\.?|sno)$/.test(t)) return 'serial';
+  if (/^(s\.?\s*no\.?|sr\.?\s*no\.?|sl\.?\s*no\.?|srl\.?|sno)$/.test(t)) return 'serial';
   if (/value\s*(date|dt)|val\.?\s*(date|dt)/.test(t)) return 'valueDate';
-  if (/^(txn|tran|transaction|post(?:ing)?|book)?\s*(date|dt\.?)$/.test(t) || /\b(txn|tran|transaction)\s*date\b/.test(t)) {
+  if (
+    /^(txn\.?|tran\.?|trans\.?|transaction|post(?:ing)?\.?|entry|book)?\s*(date|dt\.?)$/.test(t) ||
+    /\b(txn\.?|tran\.?|trans\.?|transaction|post(?:ing)?)\s*date\b/.test(t)
+  ) {
     return 'date';
   }
-  if (/(narration|particulars|description|transaction\s*remarks?|remarks?|details)/.test(t)) {
+  if (/(narration|particulars|description|transaction\s*remarks?|transaction\s*details?|remarks?|details)/.test(t)) {
     return 'narration';
   }
-  if (/(chq\.?\s*\/?\s*ref|cheque|chq\.?\s*no|ref\.?\s*no|instrument|utr)/.test(t) && !/date/.test(t)) {
+  if (
+    /(chq\.?\s*\/?\s*ref|cheque|chq\.?\s*no|ref\.?\s*no|reference|instrument|inst\.?\s*no|utr|transaction\s*id|txn\.?\s*id|tran\.?\s*id|order\s*id)/.test(t) &&
+    !/date/.test(t)
+  ) {
     return 'ref';
   }
   if (/(init\.?\s*br|branch\s*code|sol\s*id|^branch$)/.test(t)) return 'trailing';
@@ -525,7 +647,7 @@ function classifyColumnHeaderItem(
     return 'type';
   }
 
-  if (/(closing\s*bal|running\s*bal|available\s*bal|\bbalance\b|^bal\.?$)/.test(t) && !/opening/.test(t)) {
+  if (/(closing\s*bal|running\s*bal|available\s*bal|\bbalance\b|^bal\.?(?:\s*\(.*\))?$)/.test(t) && !/opening/.test(t)) {
     return 'balance';
   }
   if (/(withdrawal|withdrawals|\bdebit\b|dr\.?\s*(amt|amount)|^dr\.?$)/.test(t) && !/count/.test(t)) {
@@ -534,7 +656,7 @@ function classifyColumnHeaderItem(
   if (/(deposit|deposits|\bcredit\b|cr\.?\s*(amt|amount)|^cr\.?$)/.test(t) && !/count/.test(t)) {
     return 'credit';
   }
-  if (/^(txn|tran|transaction)?\s*(amount|amt\.?)(\s*\(.*\))?$/.test(t) || /\bamount\b/.test(t)) {
+  if (/^(txn\.?|tran\.?|transaction)?\s*(amount|amt\.?)(\s*\(.*\))?$/.test(t) || /\bamount\b/.test(t)) {
     return 'amount';
   }
   if (/^(dr\/cr|cr\/dr|d\/c|c\/d|type|txn\s*type|indicator)$/.test(t)) {
@@ -785,7 +907,7 @@ function isPdfMetadataOrFooterLine(clean: string): boolean {
 
   // Common Indian bank statement headers, metadata, page footers, legal notices
   if (
-    /^(page\s*(no\.?\s*:?\s*)?\d+(\s*(of|\/)\s*\d+)?|continued\s+(on|from)\s+(next|previous)\s+page|statement\s+of\s+account|account\s+(number|no\.?|holder|name|type|status|statement|branch|open\s+date|summary)|cust(?:omer)?\s*(id|no\.?|name|care)|cif\s*(no\.?|number|id)|branch\s*(name|code|address)?\s*:|ifsc(\s*code)?\s*:|micr(\s*code)?\s*:|cin\s*:|gstin\s*:|nominee\s*:|joint\s+holder|currency\s*:|email\s*:|phone\s*:|mobile\s*:|address\s*:|statement\s+(period|from|date|summary)|period\s*:|from\s+date\s*:|to\s+date\s*:|date\s+of\s+(issue|statement)|generated\s+on|printed\s+on|this\s+is\s+a\s+computer|requires?\s+no\s+signature|end\s+of\s+statement|legends?\s*:|abbreviations?\s*:|important\s+notes?\s*:|registered\s+office|corporate\s+office|toll\s*free|hdfc\s+bank\s+limited|state\s+bank\s+of\s+india|icici\s+bank\s+limited|axis\s+bank\s+limited|kotak\s+mahindra\s+bank|punjab\s+national\s+bank)/i.test(
+    /^(page\s*(no\.?\s*:?\s*)?\d+(\s*(of|\/)\s*\d+)?|continued\s+(on|from)\s+(next|previous)\s+page|statement\s+of\s+account|account\s+(number|no\.?|holder|name|type|status|statement|branch|open\s+date|summary)|cust(?:omer)?\s*(id|no\.?|name|care)|cif\s*(no\.?|number|id)|branch\s*(name|code|address)?\s*:|ifsc(\s*code)?\s*:|micr(\s*code)?\s*:|cin\s*:|gstin\s*:|nominee\s*:|joint\s+holder|currency\s*:|email\s*:|phone\s*:|mobile\s*:|address\s*:|statement\s+(period|from|date|summary)|period\s*:|from\s+date\s*:|to\s+date\s*:|date\s+of\s+(issue|statement)|generated\s+on|printed\s+on|this\s+is\s+a\s+computer|requires?\s+no\s+signature|end\s+of\s+statement|legends?\s*:|abbreviations?\s*:|important\s+notes?\s*:|registered\s+office|corporate\s+office|toll\s*free|hdfc\s+bank\s+limited|state\s+bank\s+of\s+india|icici\s+bank\s+limited|axis\s+bank\s+limited|kotak\s+mahindra\s+bank|punjab\s+national\s+bank|bank\s+of\s+india|slice\s+small\s+finance\s+bank|north\s+east\s+small\s+finance\s+bank|slice\s+savings\s+account|star\s+connect)/i.test(
       clean
     )
   ) {
@@ -794,7 +916,7 @@ function isPdfMetadataOrFooterLine(clean: string): boolean {
 
   // Repeated table headers that weren't caught by positioned geometry
   if (
-    /^(s\.?\s*no\.?\s+|sr\.?\s*no\.?\s+)?(txn\s+date|tran\s+date|transaction\s+date|value\s+date|date|post\s+date)\s+(value\s+date|tran(?:saction)?\s+date|narration|particulars|description|chq|cheque|mode)/i.test(
+    /^(s\.?\s*no\.?\s+|sr\.?\s*no\.?\s+|sl\.?\s*no\.?\s+|srl\.?\s+)?(txn\.?\s+date|tran\.?\s+date|trans\.?\s+date|transaction\s+date|value\s+date|date|post\.?\s+date)\s+(value\s+date|tran(?:saction)?\s+date|narration|particulars|description|details|chq|cheque|mode)/i.test(
       clean
     )
   ) {
@@ -803,7 +925,7 @@ function isPdfMetadataOrFooterLine(clean: string): boolean {
 
   // Secondary wrapped table header fragments
   if (
-    /^(amt\.?\s+amt\.?|withdrawal\s+deposit|dr\s+cr|\(inr\)\s+\(inr\)|cheque\s+no\.?\s+particulars)/i.test(
+    /^(amt\.?\s+amt\.?|withdrawal\s+deposit|dr\s+cr|\(inr\)\s+\(inr\)|\(rs\.?\)\s+\(rs\.?\)|cheque\s+no\.?\s+particulars)/i.test(
       clean
     )
   ) {
@@ -821,9 +943,13 @@ function isSummaryOrBalanceMarkerLine(clean: string): boolean {
 
 /**
  * Extracts Opening Balance and printed Closing Balance across all pages,
- * including HDFC's 2-line tabular Statement Summary block at the end of the PDF.
+ * including HDFC's 2-line tabular Statement Summary block and BOI's per-page
+ * Carried Forward / Brought Forward lines (never confusing intermediate C/F with final closing balance).
  */
-function extractSummaryBalances(lines: PdfPositionedLine[]): {
+function extractSummaryBalances(
+  lines: PdfPositionedLine[],
+  totalPages: number
+): {
   openingBalance?: number;
   closingBalance?: number;
   summaryLineIndices: Set<number>;
@@ -836,9 +962,7 @@ function extractSummaryBalances(lines: PdfPositionedLine[]): {
     const clean = lines[i].text.replace(/\s+/g, ' ').trim();
     const lower = clean.toLowerCase();
 
-    // Case 1: HDFC-style 2-line summary table:
-    // Line i:   "Opening Balance   Dr Count   Cr Count   Debits   Credits   Closing Bal"
-    // Line i+1: "1,83,450.00       12         3          58,200.00 1,65,000.00 2,90,250.00"
+    // Case 1: HDFC-style 2-line summary table
     if (
       /opening\s*bal/.test(lower) &&
       /closing\s*bal/.test(lower) &&
@@ -855,7 +979,7 @@ function extractSummaryBalances(lines: PdfPositionedLine[]): {
       continue;
     }
 
-    // Case 2: Single-line Opening Balance / Balance B/F / Brought Forward
+    // Case 2: Opening Balance / Balance B/F / Brought Forward
     if (
       /(?:^|\b)(opening\s+bal(?:ance)?|balance\s+b\/f|brought\s+forward|op\.?\s*bal)(?:\b|:)/i.test(
         clean
@@ -874,7 +998,7 @@ function extractSummaryBalances(lines: PdfPositionedLine[]): {
       continue;
     }
 
-    // Case 3: Single-line Closing Balance / Balance C/F / Carried Forward
+    // Case 3: Closing Balance / Balance C/F / Carried Forward
     if (
       /(?:^|\b)(closing\s+bal(?:ance)?|balance\s+c\/f|carried\s+forward|cl\.?\s*bal)(?:\b|:)/i.test(
         clean
@@ -882,10 +1006,15 @@ function extractSummaryBalances(lines: PdfPositionedLine[]): {
       !/(opening\s+bal)/i.test(clean)
     ) {
       const amounts = extractAmountMatchesFromText(clean);
+      const isExplicitClosing = /closing\s+bal|cl\.?\s*bal/i.test(clean);
+      const isLastPage = lines[i].pageNum >= totalPages;
       if (amounts.length > 0) {
         const tok = amounts[amounts.length - 1];
         const signed = tok.isDr || tok.isNegative ? -tok.val : tok.val;
-        closingBalance = signed;
+        // Only treat intermediate Carried Forward as page subtotal, not statement closing balance
+        if (isExplicitClosing || isLastPage) {
+          closingBalance = signed;
+        }
         summaryLineIndices.add(i);
       } else if (isSummaryOrBalanceMarkerLine(clean)) {
         summaryLineIndices.add(i);
@@ -1003,7 +1132,38 @@ function matchTransactionRowStart(
 }
 
 const STANDALONE_TYPE_REGEX = /^\(?((?:CR|DR|C|D))\.?\)?$/i;
-const WHOLE_NUMBER_COL_REGEX = /^[₹$]?[+-]?\(?(?:\d{1,3}(?:,\d{2,3})+|\d{1,7})\)?(?:\s*(?:\(?CR\.?\)?|\(?DR\.?\)?))?$/i;
+const WHOLE_NUMBER_COL_REGEX =
+  /^[+-]?\(?[₹$]?\s*[+-]?(?:\d{1,3}(?:,\d{2,3})+|\d{1,10})\)?(?:\s*(?:\(?CR\.?\)?|\(?DR\.?\)?))?$/i;
+
+/**
+ * Normalizes raw OCR text lines carefully without mutating numeric transaction amounts:
+ * strips box-drawing/table border glyphs, normalizes Unicode quotes/dashes, and drops
+ * blank or pure-noise OCR output so invalid rows are never fabricated as transactions.
+ */
+export function normalizeOcrLineText(raw: string): string {
+  if (!raw) return '';
+  return raw
+    .replace(/[\u00A0\u2000-\u200B\uFEFF]/g, ' ')
+    .replace(/[│┃┆║─━═┌┐└┘├┤┬┴┼¦|]/g, ' ')
+    .replace(/[’‘`]/g, "'")
+    .replace(/[−–—]/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function isUsableOcrLine(normalized: string, confidence?: number): boolean {
+  if (!normalized || normalized.length < 3) return false;
+  // Require at least 2 alphanumeric characters
+  const alphaNumCount = (normalized.match(/[A-Za-z0-9]/g) || []).length;
+  if (alphaNumCount < 2) return false;
+  // Reject very low confidence noise unless it still contains a recognizable date or monetary amount
+  if (confidence !== undefined && confidence < 25) {
+    const hasDate = DATE_AT_START_REGEX.test(normalized) || SERIAL_AND_DATE_START_REGEX.test(normalized);
+    const hasAmount = extractAmountMatchesFromText(normalized).length > 0;
+    if (!hasDate && !hasAmount) return false;
+  }
+  return true;
+}
 
 function extractAmountTokensFromPositionedLine(
   line: PdfPositionedLine,
@@ -1250,7 +1410,7 @@ function extractValueDateFromLine(
 function inferDirectionFromNarration(text: string): 'debit' | 'credit' {
   const u = text.toUpperCase();
   if (
-    /\b(BY\s+TRANSFER|NEFT\s+CR|NEFT\/CR|IMPS\s+CR|IMPS\/CR|RTGS\s+CR|RTGS\/CR|UPI\/CR|UPI-CR|UPIIN|CREDIT|SALARY|REFUND|INT\.PD|INTEREST\s+PAID|SB\s+INT|DIVIDEND|DEPOSIT|CASHBACK|REVERSAL|BY\s+CLG|OW\s+CLG)\b/.test(
+    /\b(BY\s+TRANSFER|BY\s+CASH|NEFT\s+CR|NEFT\/CR|IMPS\s+CR|IMPS\/CR|RTGS\s+CR|RTGS\/CR|UPI\/CR|UPI-CR|UPI-CREDIT|UPIIN|CREDIT|SALARY|REFUND|INT\.PD|INTEREST\s*CR\.?|INTEREST\s+PAID|SB\s+INT|DIVIDEND|DEPOSIT|CASHBACK|REVERSAL|BY\s+CLG|OW\s+CLG)\b/.test(
       u
     )
   ) {
@@ -1260,7 +1420,7 @@ function inferDirectionFromNarration(text: string): 'debit' | 'credit' {
 }
 
 const STRONG_TX_START_PREFIX =
-  /^(?:TO\s+TRANSFER|BY\s+TRANSFER|UPI[-/]|NEFT[-/\s]|IMPS[-/\s]|RTGS[-/\s]|POS\s+|ATM[-/\s]|ATW[-/\s]|NWD[-/\s]|ACH\s+|NACH[-/\s]|CHQ[-/\s]|CHEQUE[-/\s]|CLG[-/\s]|IW\s+CLG|OW\s+CLG|MMT\/)/i;
+  /^(?:TO\s+TRANSFER|BY\s+TRANSFER|TO\s+CASH|BY\s+CASH|UPI[-/]|NEFT[-/\s]|IMPS[-/\s]|RTGS[-/\s]|POS[\s/-]|ATM[-/\s]|ATW[-/\s]|NWD[-/\s]|ACH\s+|NACH[-/\s]|CHQ[-/\s]|CHEQUE[-/\s]|CLG[-/\s]|IW\s+CLG|OW\s+CLG|MMT\/|MB\/|IB\/|INTEREST\s+CR)/i;
 
 interface GroupedPdfRecord {
   pageNum: number;
@@ -1268,10 +1428,12 @@ interface GroupedPdfRecord {
   dateStr: string;
   parsedDate: string;
   valueDate?: string;
+  explicitRefNo?: string;
   narrationParts: string[];
   rawLines: string[];
   amountTokens: ExtractedAmountToken[];
   geometry: PdfColumnGeometry;
+  ocrConfidences: number[];
 }
 
 /**
@@ -1485,20 +1647,36 @@ export function parsePdfStatementWithStrategies(params: {
   accountId: string;
   existingHashes: Set<string>;
   bankHint?: BankCode;
+  forceBankStrategy?: boolean;
   pageCount?: number;
+  pagesProcessed?: number;
+  extractionMethod?: 'digital_text' | 'hybrid_ocr' | 'ocr';
+  ocrPagesProcessed?: number;
+  ocrAverageConfidence?: number;
 }): PdfParseDetailedResult {
-  const { lines, accountId, existingHashes, bankHint } = params;
+  const {
+    lines,
+    accountId,
+    existingHashes,
+    bankHint,
+    forceBankStrategy = false,
+    extractionMethod = 'digital_text',
+    ocrPagesProcessed,
+    ocrAverageConfidence,
+  } = params;
+  const distinctPages = new Set(lines.map((l) => l.pageNum));
   const totalPages =
     params.pageCount ??
     (lines.length > 0 ? Math.max(...lines.map((l) => l.pageNum)) : 0);
+  const pagesProcessed = params.pagesProcessed ?? distinctPages.size;
 
-  const strategy = detectBankFromPdfLines(lines, bankHint);
+  const strategy = detectBankFromPdfLines(lines, bankHint, forceBankStrategy);
   const { byPage, primary, headerLineIndexSet } = detectPerPageColumnGeometry(lines);
   const {
     openingBalance,
     closingBalance: printedClosingBalance,
     summaryLineIndices,
-  } = extractSummaryBalances(lines);
+  } = extractSummaryBalances(lines, totalPages);
 
   const grouped: GroupedPdfRecord[] = [];
   const unrecognizedRows: UnrecognizedRow[] = [];
@@ -1518,7 +1696,6 @@ export function parsePdfStatementWithStrategies(params: {
       isPdfMetadataOrFooterLine(clean)
     ) {
       skippedRows++;
-      // Flush any orphaned pre-date buffer when hitting page header/footer
       if (pendingPreDateNarration.length > 0 && grouped.length > 0) {
         grouped[grouped.length - 1].narrationParts.push(...pendingPreDateNarration);
         pendingPreDateNarration = [];
@@ -1530,13 +1707,13 @@ export function parsePdfStatementWithStrategies(params: {
     const rowStart = matchTransactionRowStart(lines, i, pageGeom, strategy);
 
     if (rowStart) {
-      // Combine line i and line i+1 if a 2-line wrapped date was stitched
       const mergedLine: PdfPositionedLine = rowStart.consumedNextLine
         ? {
             y: line.y,
             pageNum: line.pageNum,
             text: `${clean} ${lines[i + 1].text.trim()}`.trim(),
             items: [...line.items, ...lines[i + 1].items],
+            ocrConfidence: line.ocrConfidence,
           }
         : line;
 
@@ -1548,6 +1725,20 @@ export function parsePdfStatementWithStrategies(params: {
       const narrPart = extractNarrationPartFromLine(mergedLine, rowStart.restText, pageGeom, true);
       const valueDate = extractValueDateFromLine(mergedLine, rowStart.restText, pageGeom);
 
+      // Extract explicit reference number if positioned in refX column
+      let explicitRefNo: string | undefined;
+      if (pageGeom.refX !== undefined && mergedLine.items.length > 0) {
+        const refItem = mergedLine.items.find((it) => {
+          const center = it.x + it.width / 2;
+          return (
+            Math.abs(center - pageGeom.refX!) <= 42 &&
+            !/^[-–—]+$/.test(it.str.trim()) &&
+            /[A-Z0-9]{5,}/i.test(it.str.trim())
+          );
+        });
+        if (refItem) explicitRefNo = refItem.str.trim();
+      }
+
       const narrationParts: string[] = [];
       if (pendingPreDateNarration.length > 0) {
         narrationParts.push(...pendingPreDateNarration);
@@ -1555,37 +1746,54 @@ export function parsePdfStatementWithStrategies(params: {
       }
       if (narrPart) narrationParts.push(narrPart);
 
+      const ocrConfidences: number[] = [];
+      if (line.ocrConfidence !== undefined) ocrConfidences.push(line.ocrConfidence);
+
       grouped.push({
         pageNum: line.pageNum,
         rowIndex: i + 1,
         dateStr: rowStart.dateStr,
         parsedDate: rowStart.parsedDate,
         valueDate,
+        explicitRefNo,
         narrationParts,
         rawLines: rowStart.consumedNextLine ? [clean, lines[i + 1].text.trim()] : [clean],
         amountTokens,
         geometry: pageGeom,
+        ocrConfidences,
       });
 
       if (rowStart.consumedNextLine) {
-        i++; // Advance past the consumed year continuation line
+        i++;
       }
       continue;
     }
 
     // Non-date line: check if it looks like a vertically-centered pre-date narration prefix for the NEXT row
+    // Only steal as pre-date prefix when it starts with a strong transaction prefix AND is clearly
+    // vertically attached to the upcoming row (first row on page or closer to next row than previous line).
     if (
-      grouped.length > 0 &&
-      grouped[grouped.length - 1].amountTokens.length > 0 &&
-      STRONG_TX_START_PREFIX.test(clean) &&
+      (grouped.length === 0 || grouped[grouped.length - 1].amountTokens.length > 0) &&
       i + 1 < lines.length &&
-      lines[i + 1].pageNum === line.pageNum
+      lines[i + 1].pageNum === line.pageNum &&
+      STRONG_TX_START_PREFIX.test(clean) &&
+      extractAmountTokensFromPositionedLine(line, pageGeom, clean).length === 0
     ) {
-      const nextPageGeom = byPage.get(lines[i + 1].pageNum) || primary;
-      const nextStartsRow = matchTransactionRowStart(lines, i + 1, nextPageGeom, strategy);
-      if (nextStartsRow) {
-        pendingPreDateNarration.push(clean);
-        continue;
+      const nextGap = Math.abs(line.y - lines[i + 1].y);
+      const prevLine = i > 0 ? lines[i - 1] : undefined;
+      const isNewPageOrSeparated =
+        grouped.length === 0 ||
+        !prevLine ||
+        prevLine.pageNum !== line.pageNum ||
+        Math.abs(prevLine.y - line.y) > nextGap + 2;
+
+      if (nextGap <= 18 && isNewPageOrSeparated) {
+        const nextPageGeom = byPage.get(lines[i + 1].pageNum) || primary;
+        const nextStartsRow = matchTransactionRowStart(lines, i + 1, nextPageGeom, strategy);
+        if (nextStartsRow) {
+          pendingPreDateNarration.push(clean);
+          continue;
+        }
       }
     }
 
@@ -1598,17 +1806,34 @@ export function parsePdfStatementWithStrategies(params: {
         // Amounts appeared on line 2/3 of this transaction
         current.amountTokens.push(...lineAmounts);
         current.rawLines.push(clean);
+        if (line.ocrConfidence !== undefined) current.ocrConfidences.push(line.ocrConfidence);
+        const narrPart = extractNarrationPartFromLine(line, clean, pageGeom, false);
+        if (narrPart) current.narrationParts.push(narrPart);
+        continue;
+      }
+
+      // Balance wrapped onto line 2 while transaction amount was on line 1
+      if (
+        current.amountTokens.length === 1 &&
+        lineAmounts.length === 1 &&
+        pageGeom.balanceX !== undefined &&
+        lineAmounts[0].xCenter !== undefined &&
+        Math.abs(lineAmounts[0].xCenter - pageGeom.balanceX) <= 38 &&
+        (current.amountTokens[0].xCenter === undefined ||
+          Math.abs(current.amountTokens[0].xCenter - pageGeom.balanceX) > 38)
+      ) {
+        current.amountTokens.push(lineAmounts[0]);
+        current.rawLines.push(clean);
         const narrPart = extractNarrationPartFromLine(line, clean, pageGeom, false);
         if (narrPart) current.narrationParts.push(narrPart);
         continue;
       }
 
       if (lineAmounts.length === 0) {
-        // Pure wrapped narration line (UPI handle, merchant address, NEFT remarks, cheque details)
-        // Guard against stray page-bottom boilerplate that slipped past metadata regex
         if (!/^(note:|disclaimer:|please\s+note|for\s+any\s+query|customer\s+service)/i.test(clean)) {
           current.narrationParts.push(clean);
           current.rawLines.push(clean);
+          if (line.ocrConfidence !== undefined) current.ocrConfidences.push(line.ocrConfidence);
         } else {
           skippedRows++;
         }
@@ -1626,10 +1851,9 @@ export function parsePdfStatementWithStrategies(params: {
       continue;
     }
 
-    // Line appeared before any transaction started and wasn't recognized as header/metadata:
-    // If it contains a monetary amount or date-like token, record as unrecognized row (never silently drop!)
+    // Line appeared before any transaction started and wasn't recognized as header/metadata
     const orphanAmounts = extractAmountMatchesFromText(clean);
-    const hasDateLike = /\b\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}\b/.test(clean);
+    const hasDateLike = /\b\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}\b|\b\d{1,2}\s+[A-Za-z]{3}\s+['’‘]?\d{2,4}\b/.test(clean);
     if (orphanAmounts.length > 0 || hasDateLike) {
       unrecognizedRows.push({
         pageNum: line.pageNum,
@@ -1644,7 +1868,7 @@ export function parsePdfStatementWithStrategies(params: {
     }
   }
 
-  // First pass: extract candidate running balance & primary transaction amount for chronological order detection
+  // First pass: detect chronological order
   const orderProbe = grouped
     .filter((rec) => rec.amountTokens.length > 0)
     .map((rec) => {
@@ -1663,7 +1887,6 @@ export function parsePdfStatementWithStrategies(params: {
 
   const chronologicalOrder = detectChronologicalOrder(orderProbe);
 
-  // Build provisional balance array per grouped record so reverse-chronological rows can check neighbor balance
   const recordBalances: Array<number | undefined> = grouped.map((rec) => {
     if (rec.amountTokens.length >= 2) {
       const lastTok = rec.amountTokens[rec.amountTokens.length - 1];
@@ -1671,6 +1894,12 @@ export function parsePdfStatementWithStrategies(params: {
     }
     return undefined;
   });
+
+  // Determine if this statement normally carries a running balance column
+  const multiTokenRowCount = grouped.filter((g) => g.amountTokens.length >= 2).length;
+  const statementHasBalanceCol =
+    primary.balanceX !== undefined ||
+    (grouped.length >= 3 && multiTokenRowCount >= Math.ceil(grouped.length * 0.6));
 
   const occurrenceCounts = new Map<string, number>();
   const previews: ParsedRowPreview[] = [];
@@ -1694,14 +1923,37 @@ export function parsePdfStatementWithStrategies(params: {
       continue;
     }
 
+    const geom = rec.geometry;
+
+    // Guard against confusing a running balance for a transaction amount when only 1 token
+    // was extracted and it clearly sits in the Balance column!
+    if (rec.amountTokens.length === 1 && statementHasBalanceCol && geom.balanceX !== undefined) {
+      const onlyTok = rec.amountTokens[0];
+      if (onlyTok.xCenter !== undefined) {
+        const distBal = Math.abs(onlyTok.xCenter - geom.balanceX);
+        const amtCols = [geom.debitX, geom.creditX, geom.amountX].filter(
+          (v): v is number => v !== undefined
+        );
+        const minAmtDist =
+          amtCols.length > 0
+            ? Math.min(...amtCols.map((cx) => Math.abs(onlyTok.xCenter! - cx)))
+            : Infinity;
+        if (distBal <= 35 && distBal + 12 < minAmtDist) {
+          unrecognizedRows.push({
+            pageNum: rec.pageNum,
+            rowIndex: rec.rowIndex,
+            rawText: rec.rawLines.join(' '),
+            reason: 'Only running balance detected; transaction amount column was missing or unreadable',
+          });
+          continue;
+        }
+      }
+    }
+
     let debit = 0;
     let credit = 0;
     let balance: number | undefined;
-    const geom = rec.geometry;
 
-    // Neighbor reference balance in chronological order:
-    // Ascending: balance BEFORE this transaction is previous row's balance (or openingBalance for idx=0)
-    // Descending: balance BEFORE this transaction is NEXT row's balance (or openingBalance for idx=last)
     let balanceBeforeTx: number | undefined;
     if (chronologicalOrder === 'descending') {
       balanceBeforeTx = idx + 1 < grouped.length ? recordBalances[idx + 1] : openingBalance;
@@ -1710,8 +1962,6 @@ export function parsePdfStatementWithStrategies(params: {
     }
 
     if (rec.amountTokens.length >= 3) {
-      // Three numeric tokens: could be [Debit, Credit, Balance] OR (in unpositioned plain text)
-      // [NarrationNumber, TxAmount, Balance] where narration contained something like "INV 12.50".
       const balTok = rec.amountTokens[rec.amountTokens.length - 1];
       const tokA = rec.amountTokens[rec.amountTokens.length - 3];
       const tokB = rec.amountTokens[rec.amountTokens.length - 2];
@@ -1721,7 +1971,7 @@ export function parsePdfStatementWithStrategies(params: {
         tokA.xCenter === undefined &&
         tokA.val > 0 &&
         tokB.val > 0 &&
-        ((tokB.isCr || tokB.isDr || tokB.isNegative || tokB.isPositive) ||
+        ((tokB.isCr || tokB.isDr || tokB.isNegative || tokB.isPositive || tokB.hasExplicitCurrency) ||
           (balanceBeforeTx !== undefined &&
             balance !== undefined &&
             (Math.abs(balanceBeforeTx + tokB.val - balance) <= 0.05 ||
@@ -1734,15 +1984,17 @@ export function parsePdfStatementWithStrategies(params: {
         else if (balanceBeforeTx !== undefined && balance !== undefined) {
           if (Math.abs(balanceBeforeTx + amt - balance) <= 0.05) credit = amt;
           else if (Math.abs(balanceBeforeTx - amt - balance) <= 0.05) debit = amt;
+          else if (strategy.signedCurrencyAmountMode && tokB.hasExplicitCurrency) credit = amt;
           else if (inferDirectionFromNarration(originalNarration) === 'credit') credit = amt;
           else debit = amt;
+        } else if (strategy.signedCurrencyAmountMode && tokB.hasExplicitCurrency) {
+          credit = amt;
         } else if (inferDirectionFromNarration(originalNarration) === 'credit') {
           credit = amt;
         } else {
           debit = amt;
         }
       } else {
-        // Respect bank column order (standard Debit|Credit vs ICICI Deposit|Withdrawal)
         const creditIsLeftOfDebit =
           geom.debitX !== undefined && geom.creditX !== undefined && geom.creditX < geom.debitX;
         const candDebit = creditIsLeftOfDebit ? tokB.val : tokA.val;
@@ -1753,13 +2005,12 @@ export function parsePdfStatementWithStrategies(params: {
         } else if (candCredit > 0 && candDebit === 0) {
           credit = candCredit;
         } else {
-          // Both > 0 or both 0 — preserve both so validation flags "Both debit and credit populated"
           debit = candDebit;
           credit = candCredit;
         }
       }
     } else if (rec.amountTokens.length === 2) {
-      // Two numeric columns: [Transaction Amount, Running Balance]
+      // Standard 2-token row: [Transaction Amount, Running Balance]
       const txTok = rec.amountTokens[0];
       const balTok = rec.amountTokens[1];
       balance = balTok.isDr || balTok.isNegative ? -balTok.val : balTok.val;
@@ -1775,28 +2026,34 @@ export function parsePdfStatementWithStrategies(params: {
           credit = amt;
         } else if (Math.abs(balanceBeforeTx - amt - balance) <= 0.05) {
           debit = amt;
+        } else if (strategy.signedCurrencyAmountMode && txTok.hasExplicitCurrency) {
+          // Slice Bank convention: negative (-₹) = debit, unsigned positive (₹) = credit
+          credit = amt;
         } else {
-          // Fallback to column X-geometry, then narration keywords
           const geomDir = classifySingleAmountDirectionByGeometry(txTok, geom);
           const dir = geomDir || inferDirectionFromNarration(originalNarration);
           if (dir === 'credit') credit = amt;
           else debit = amt;
         }
+      } else if (strategy.signedCurrencyAmountMode && txTok.hasExplicitCurrency) {
+        // Row #1 of Slice statement: unsigned positive ₹0.29 / ₹1,400 is credit (debits always have -₹)
+        credit = amt;
       } else {
-        // First/boundary row without printed opening balance: use column X-geometry first, then narration
         const geomDir = classifySingleAmountDirectionByGeometry(txTok, geom);
         const dir = geomDir || inferDirectionFromNarration(originalNarration);
         if (dir === 'credit') credit = amt;
         else debit = amt;
       }
     } else {
-      // Single numeric token on row (statement has no balance column)
+      // Single numeric token on row (statement without balance column)
       const txTok = rec.amountTokens[0];
       const amt = txTok.val;
       if (txTok.isCr || txTok.isPositive) {
         credit = amt;
       } else if (txTok.isDr || txTok.isNegative) {
         debit = amt;
+      } else if (strategy.signedCurrencyAmountMode && txTok.hasExplicitCurrency) {
+        credit = amt;
       } else {
         const geomDir = classifySingleAmountDirectionByGeometry(txTok, geom);
         const dir = geomDir || inferDirectionFromNarration(originalNarration);
@@ -1807,6 +2064,18 @@ export function parsePdfStatementWithStrategies(params: {
 
     const finalNarration = originalNarration || 'Bank Transaction';
     const parsed = parseNarration(finalNarration);
+    const resolvedRef =
+      rec.explicitRefNo && !/^0+$/.test(rec.explicitRefNo)
+        ? rec.explicitRefNo
+        : parsed.referenceNo;
+
+    const avgRowOcrConf =
+      rec.ocrConfidences.length > 0
+        ? Math.round(
+            rec.ocrConfidences.reduce((sum, c) => sum + c, 0) / rec.ocrConfidences.length
+          )
+        : undefined;
+    const isUncertainOcr = avgRowOcrConf !== undefined && avgRowOcrConf < 75;
 
     const validationErrors: string[] = [];
     if (!parseDateToken(rec.parsedDate)) validationErrors.push('Invalid transaction date');
@@ -1817,7 +2086,7 @@ export function parsePdfStatementWithStrategies(params: {
     if (debit > 0 && credit > 0) validationErrors.push('Both debit and credit populated');
 
     const baseSig = `${rec.parsedDate}|${debit.toFixed(2)}|${credit.toFixed(2)}|${
-      parsed.referenceNo || finalNarration.toLowerCase()
+      resolvedRef || finalNarration.toLowerCase()
     }|${balance !== undefined ? balance.toFixed(2) : ''}`;
     const occ = (occurrenceCounts.get(baseSig) || 0) + 1;
     occurrenceCounts.set(baseSig, occ);
@@ -1828,7 +2097,7 @@ export function parsePdfStatementWithStrategies(params: {
       debit,
       credit,
       originalNarration: finalNarration,
-      referenceNo: parsed.referenceNo,
+      referenceNo: resolvedRef,
       balance,
       occurrenceIndex: occ,
     });
@@ -1843,18 +2112,21 @@ export function parsePdfStatementWithStrategies(params: {
       description: parsed.description,
       beneficiary: parsed.beneficiary,
       upiId: parsed.upiId,
-      referenceNo: parsed.referenceNo,
+      referenceNo: resolvedRef,
       debit,
       credit,
       balance,
       transactionType: parsed.transactionType,
       dedupeHash,
       isDuplicate,
-      selected: !isDuplicate && validationErrors.length === 0,
+      // Do not auto-select low-confidence OCR rows so the user reviews them manually first
+      selected: !isDuplicate && validationErrors.length === 0 && !isUncertainOcr,
       validationErrors,
       categoryConfidence: 'uncategorized',
       pageNum: rec.pageNum,
       rawRowText: rec.rawLines.join(' '),
+      ocrConfidence: avgRowOcrConf,
+      isUncertainOcr,
     });
   }
 
@@ -1884,23 +2156,37 @@ export function parsePdfStatementWithStrategies(params: {
       `${unrecognizedRows.length} unrecognized row${unrecognizedRows.length === 1 ? '' : 's'} could not be matched cleanly — inspect below to ensure no transactions were missed.`
     );
   }
+  const uncertainOcrCount = previews.filter((r) => r.isUncertainOcr).length;
+  if (uncertainOcrCount > 0) {
+    parsingErrors.push(
+      `${uncertainOcrCount} OCR-extracted row${uncertainOcrCount === 1 ? '' : 's'} had low confidence (<75%) and were deselected for manual verification.`
+    );
+  }
   if (balanceReconciliation.status === 'mismatch' && balanceReconciliation.discrepancy !== undefined) {
     parsingErrors.push(
       `Balance reconciliation mismatch of ₹${Math.abs(balanceReconciliation.discrepancy).toFixed(2)} (${balanceReconciliation.rowLevelMismatches} row transition mismatch${balanceReconciliation.rowLevelMismatches === 1 ? '' : 'es'}). Check for missing rows or inverted Dr/Cr.`
     );
   }
 
+  // Strictly consistent diagnostic counters:
+  // totalRowsDetected === successfullyParsed + unrecognizedRows.length
+  // successfullyParsed === validCount + invalidCount
   const diagnostics: ExtractionDiagnostics = {
     fileType: 'pdf',
     detectedBank: strategy.bankCode,
-    strategyUsed: strategy.name,
+    strategyUsed: forceBankStrategy ? `${strategy.name} (Manual Override)` : strategy.name,
+    extractionMethod,
     totalPages,
-    totalRowsDetected: grouped.length + unrecognizedRows.length,
+    pagesProcessed,
+    rawLinesExtracted: lines.length,
+    totalRowsDetected: previews.length + unrecognizedRows.length,
     successfullyParsed: previews.length,
     validCount,
     invalidCount,
     skippedRows,
     duplicateCount,
+    ocrPagesProcessed,
+    ocrAverageConfidence,
     parsingErrors,
     unrecognizedRows,
     balanceReconciliation,

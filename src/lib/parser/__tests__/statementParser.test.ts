@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import * as XLSX from 'xlsx';
 import {
   buildPreviewRowsFromTabularWithDiagnostics,
+  detectBankFromPdfLines,
   inferColumnMapping,
+  isUsableOcrLine,
+  normalizeOcrLineText,
   parseCsvText,
   parseExcelBuffer,
   parseFlexibleDate,
@@ -1083,6 +1086,499 @@ test('3-page PDF extracts all 12 transactions without stopping early and stitche
   assert.ok(res.rows[1].originalNarration.includes('MG ROAD BENGALURU'));
   assert.equal(res.diagnostics.balanceReconciliation.status, 'matched');
   assert.equal(res.diagnostics.balanceReconciliation.discrepancy, 0);
+});
+
+// ---------------------------------------------------------------------------
+// 13. Slice Bank Multi-Page PDF: Exact User Examples, Apostrophe Dates, -₹ Debits,
+//     Indian Lakh Currency, Split PDF.js Tokens, Multi-line Wrapping & Non-HDFC Detection
+// ---------------------------------------------------------------------------
+test('Slice Bank multi-page PDF detects SLICE (not HDFC), parses all exact examples, negative -₹ debits, ₹1,67,410.80 formatting, and reconciles balance', () => {
+  // Also test raw PDF.js split tokens ("-" + "₹" + "2,000") via reconstructPdfPositionedLines
+  const rawPages: Array<{ pageNum: number; items: RawPdfTextItem[] }> = [
+    {
+      pageNum: 1,
+      items: [
+        { x: 30, y: 775, width: 120, height: 11, str: 'slice savings account' },
+        { x: 30, y: 760, width: 220, height: 8, str: 'North East Small Finance Bank Ltd. · Account Statement' },
+        { x: 30, y: 745, width: 190, height: 8, str: 'Opening Balance ₹2,008.83' },
+        // Column headers
+        { x: 30, y: 720, width: 45, height: 8, str: 'Date' },
+        { x: 92, y: 720, width: 170, height: 8, str: 'Description' },
+        { x: 295, y: 720, width: 85, height: 8, str: 'Transaction ID' },
+        { x: 410, y: 720, width: 65, height: 8, str: 'Amount' },
+        { x: 500, y: 720, width: 65, height: 8, str: 'Balance' },
+
+        // Exact User Example 1: Interest Credit
+        { x: 30, y: 695, width: 42, height: 8, str: "01 Sep '26" },
+        { x: 92, y: 695, width: 165, height: 8, str: 'Interest Cr. for 31-Aug-2026' },
+        { x: 295, y: 695, width: 85, height: 8, str: '20260901133776201' },
+        { x: 415, y: 695, width: 30, height: 8, str: '₹0.29' },
+        { x: 505, y: 695, width: 48, height: 8, str: '₹2,009.12' },
+
+        // Exact User Example 2: UPI-Debit with split "-", "₹", "2,000" chunks & counterparty "-SBI"
+        { x: 30, y: 672, width: 42, height: 8, str: "01 Sep '26" },
+        { x: 92, y: 672, width: 185, height: 8, str: 'UPI-Debit-624454175813-Abhigyan Gupta-SBI' },
+        { x: 295, y: 672, width: 85, height: 8, str: '20260901775423301' },
+        { x: 412, y: 672, width: 4, height: 8, str: '-' },
+        { x: 416.5, y: 672, width: 5, height: 8, str: '₹' },
+        { x: 422, y: 672, width: 24, height: 8, str: '2,000' },
+        { x: 505, y: 672, width: 32, height: 8, str: '₹9.12' },
+
+        // Exact User Example 3: UPI-Credit with counterparty "-BKID0" & whole rupee ₹1,400
+        { x: 30, y: 649, width: 42, height: 8, str: "02 Sep '26" },
+        { x: 92, y: 649, width: 185, height: 8, str: 'UPI-Credit-624540225534-RAJAT SONI-BKID0' },
+        { x: 295, y: 649, width: 80, height: 8, str: '2026090216667301' },
+        { x: 415, y: 649, width: 34, height: 8, str: '₹1,400' },
+        { x: 505, y: 649, width: 48, height: 8, str: '₹1,409.12' },
+
+        { x: 260, y: 38, width: 55, height: 7, str: 'Page 1 of 2' },
+      ],
+    },
+    {
+      pageNum: 2,
+      items: [
+        { x: 30, y: 775, width: 120, height: 11, str: 'slice savings account' },
+        { x: 30, y: 745, width: 45, height: 8, str: 'Date' },
+        { x: 92, y: 745, width: 170, height: 8, str: 'Description' },
+        { x: 295, y: 745, width: 85, height: 8, str: 'Transaction ID' },
+        { x: 410, y: 745, width: 65, height: 8, str: 'Amount' },
+        { x: 500, y: 745, width: 65, height: 8, str: 'Balance' },
+
+        // Row 4: Large Indian lakh credit ₹1,67,410.80 with HDFC counterparty in narration + multi-line wrap
+        { x: 30, y: 718, width: 42, height: 8, str: "05 Sep '26" },
+        { x: 92, y: 718, width: 185, height: 8, str: 'NEFT-Credit-ACME TECHNOLOGIES-HDFC0000240' },
+        { x: 295, y: 718, width: 85, height: 8, str: '20260905998811223' },
+        { x: 410, y: 718, width: 58, height: 8, str: '₹1,67,410.80' },
+        { x: 500, y: 718, width: 60, height: 8, str: '₹1,68,819.92' },
+        { x: 92, y: 707, width: 145, height: 8, str: 'Monthly Retainer Payout Sep 2026' },
+
+        // Row 5: Multi-line UPI debit with missing reference ID
+        { x: 30, y: 684, width: 42, height: 8, str: "08 Sep '26" },
+        { x: 92, y: 684, width: 175, height: 8, str: 'UPI-Debit-625112349876-SWIGGY INSTAMART' },
+        { x: 412, y: 684, width: 42, height: 8, str: '-₹1,409.12' },
+        { x: 500, y: 684, width: 60, height: 8, str: '₹1,67,410.80' },
+        { x: 92, y: 673, width: 130, height: 8, str: 'HDFC0000123 Groceries Order' },
+
+        { x: 30, y: 640, width: 165, height: 8, str: 'Closing Balance ₹1,67,410.80' },
+        { x: 260, y: 38, width: 55, height: 7, str: 'Page 2 of 2' },
+      ],
+    },
+  ];
+
+  const lines = reconstructPdfPositionedLines(rawPages);
+  // Even with NO bank hint (or a stale filename), Slice must be detected as SLICE (NEVER HDFC!)
+  const res = parsePdfPositionedLines(lines, 'acc_slice', new Set(), undefined, 2);
+
+  assert.equal(res.diagnostics.detectedBank, 'SLICE');
+  assert.equal(res.diagnostics.totalPages, 2);
+  assert.equal(res.diagnostics.pagesProcessed, 2);
+  assert.equal(res.rows.length, 5);
+  assert.equal(res.diagnostics.validCount, 5);
+  assert.equal(res.diagnostics.invalidCount, 0);
+  assert.equal(res.diagnostics.unrecognizedRows.length, 0);
+  assert.equal(
+    res.diagnostics.totalRowsDetected,
+    res.diagnostics.successfullyParsed + res.diagnostics.unrecognizedRows.length
+  );
+
+  // Example 1: Interest Cr. ₹0.29 -> credit, balance ₹2,009.12
+  assert.equal(res.rows[0].date, '2026-09-01');
+  assert.equal(res.rows[0].credit, 0.29);
+  assert.equal(res.rows[0].debit, 0);
+  assert.equal(res.rows[0].balance, 2009.12);
+  assert.equal(res.rows[0].referenceNo, '20260901133776201');
+  assert.equal(res.rows[0].beneficiary, 'Interest Credit');
+
+  // Example 2: UPI-Debit -₹2,000 -> debit, balance ₹9.12
+  assert.equal(res.rows[1].date, '2026-09-01');
+  assert.equal(res.rows[1].debit, 2000);
+  assert.equal(res.rows[1].credit, 0);
+  assert.equal(res.rows[1].balance, 9.12);
+  assert.equal(res.rows[1].referenceNo, '20260901775423301');
+  assert.equal(res.rows[1].beneficiary, 'Abhigyan Gupta');
+  assert.equal(res.rows[1].transactionType, 'UPI');
+
+  // Example 3: UPI-Credit ₹1,400 -> credit, balance ₹1,409.12
+  assert.equal(res.rows[2].date, '2026-09-02');
+  assert.equal(res.rows[2].credit, 1400);
+  assert.equal(res.rows[2].debit, 0);
+  assert.equal(res.rows[2].balance, 1409.12);
+  assert.equal(res.rows[2].referenceNo, '2026090216667301');
+  assert.equal(res.rows[2].beneficiary, 'Rajat Soni');
+  assert.equal(res.rows[2].transactionType, 'UPI');
+
+  // Example 4: ₹1,67,410.80 Indian lakh formatting + wrapped narration
+  assert.equal(res.rows[3].date, '2026-09-05');
+  assert.equal(res.rows[3].credit, 167410.8);
+  assert.equal(res.rows[3].balance, 168819.92);
+  assert.ok(res.rows[3].originalNarration.includes('Monthly Retainer Payout Sep 2026'));
+
+  // Example 5: Wrapped debit without ref ID
+  assert.equal(res.rows[4].date, '2026-09-08');
+  assert.equal(res.rows[4].debit, 1409.12);
+  assert.equal(res.rows[4].balance, 167410.8);
+  assert.ok(res.rows[4].originalNarration.includes('Groceries Order'));
+
+  // Balance reconciliation matches ₹2,008.83 -> ₹1,67,410.80
+  assert.equal(res.diagnostics.balanceReconciliation.status, 'matched');
+  assert.equal(res.diagnostics.balanceReconciliation.discrepancy, 0);
+
+  // Also test Slice raw text-only lines (no X-items) for all 3 exact supplied lines!
+  const sliceTextOnly: PdfPositionedLine[] = [
+    { pageNum: 1, y: 780, text: 'Statement Period: 01 Sep 2026 to 30 Sep 2026', items: [] },
+    {
+      pageNum: 1,
+      y: 740,
+      text: "01 Sep '26 Interest Cr. for 31-Aug-2026 20260901133776201 ₹0.29 ₹2,009.12",
+      items: [],
+    },
+    {
+      pageNum: 1,
+      y: 720,
+      text: "01 Sep '26 UPI-Debit-624454175813-Abhigyan Gupta-SBI 20260901775423301 -₹2,000 ₹9.12",
+      items: [],
+    },
+    {
+      pageNum: 1,
+      y: 700,
+      text: "02 Sep '26 UPI-Credit-624540225534-RAJAT SONI-BKID0 2026090216667301 ₹1,400 ₹1,409.12",
+      items: [],
+    },
+  ];
+  const textOnlyRes = parsePdfPositionedLines(sliceTextOnly, 'acc_slice_txt', new Set(), undefined, 1);
+  assert.equal(textOnlyRes.diagnostics.detectedBank, 'SLICE');
+  assert.equal(textOnlyRes.rows.length, 3);
+  assert.equal(textOnlyRes.rows[0].credit, 0.29);
+  assert.equal(textOnlyRes.rows[0].balance, 2009.12);
+  assert.equal(textOnlyRes.rows[1].debit, 2000);
+  assert.equal(textOnlyRes.rows[1].balance, 9.12);
+  assert.equal(textOnlyRes.rows[2].credit, 1400);
+  assert.equal(textOnlyRes.rows[2].balance, 1409.12);
+  assert.equal(textOnlyRes.diagnostics.balanceReconciliation.status, 'matched');
+});
+
+// ---------------------------------------------------------------------------
+// 14. Bank of India (BOI) Multi-Page PDF: Separate Debit/Credit, Leading Sr No,
+//     Carried/Brought Forward Page Breaks, Variable Spacing & Multi-Line Wrapping
+// ---------------------------------------------------------------------------
+test('Bank of India (BOI) multi-page PDF extracts every transaction across 3 pages with Carried/Brought Forward breaks and reconciles balance', () => {
+  const lines: PdfPositionedLine[] = [
+    // Page 1
+    makeLine(1, 775, [{ x: 30, str: 'BANK OF INDIA' }]),
+    makeLine(1, 760, [{ x: 30, str: 'Star Connect Internet Banking · IFSC : BKID0004501' }]),
+    makeLine(1, 745, [{ x: 30, str: 'Opening Balance : 45,000.00 Cr' }]),
+    makeLine(1, 722, [
+      { x: 24, str: 'Sr No', width: 26 },
+      { x: 56, str: 'Txn Date', width: 52 },
+      { x: 118, str: 'Particulars', width: 175 },
+      { x: 305, str: 'Chq/Ref No', width: 55 },
+      { x: 372, str: 'Debit', width: 55 },
+      { x: 438, str: 'Credit', width: 55 },
+      { x: 505, str: 'Balance', width: 70 },
+    ]),
+    // Row 1 (leading Sr No with dot "1.", multi-line wrapped UPI)
+    makeLine(1, 698, [
+      { x: 24, str: '1.' },
+      { x: 56, str: '02-09-2026' },
+      { x: 118, str: 'UPI/DR/624501928374/BIGBASKET GROCERIES' },
+      { x: 305, str: '624501928374' },
+      { x: 372, str: '2,450.50' },
+      { x: 505, str: '42,549.50 Cr' },
+    ]),
+    makeLine(1, 687, [{ x: 118, str: 'bigbasket@icici HDFC0000104 Order #4421' }]),
+    // Row 2 (credit with missing ref no, wider gap)
+    makeLine(1, 655, [
+      { x: 24, str: '2.' },
+      { x: 56, str: '04-09-2026' },
+      { x: 118, str: 'BY NEFT BKIDN26247001122 SALARY CREDIT' },
+      { x: 438, str: '78,000.00' },
+      { x: 505, str: '1,20,549.50 Cr' },
+    ]),
+    // Row 3 (ATM withdrawal)
+    makeLine(1, 632, [
+      { x: 24, str: '3.' },
+      { x: 56, str: '07-09-2026' },
+      { x: 118, str: 'ATM WDL BOI LINK ROAD MUMBAI' },
+      { x: 305, str: 'ATM009912' },
+      { x: 372, str: '10,000.00' },
+      { x: 505, str: '1,10,549.50 Cr' },
+    ]),
+    // Intermediate page break Carried Forward (must NOT become a transaction or clobber final closing balance!)
+    makeLine(1, 80, [{ x: 118, str: 'Carried Forward   1,10,549.50 Cr' }]),
+    makeLine(1, 40, [{ x: 260, str: 'Page 1 of 3' }]),
+
+    // Page 2
+    makeLine(2, 775, [{ x: 30, str: 'BANK OF INDIA' }]),
+    makeLine(2, 750, [{ x: 118, str: 'Brought Forward   1,10,549.50 Cr' }]),
+    // Row 4 (no repeated table header on Page 2, vertically-centered pre-date narration)
+    makeLine(2, 725, [{ x: 118, str: 'IMPS/P2A/625388776655/LANDLORD RENT' }]),
+    makeLine(2, 714, [
+      { x: 24, str: '4.' },
+      { x: 56, str: '10-09-2026' },
+      { x: 118, str: 'SBIN0001122 SEP 2026 FLAT 402' },
+      { x: 305, str: '625388776655' },
+      { x: 372, str: '24,000.00' },
+      { x: 505, str: '86,549.50 Cr' },
+    ]),
+    // Row 5 (Cheque debit)
+    makeLine(2, 686, [
+      { x: 24, str: '5.' },
+      { x: 56, str: '14-09-2026' },
+      { x: 118, str: 'TO CLG CHQ NO 018824 ELECTRICITY BOARD' },
+      { x: 305, str: '018824' },
+      { x: 372, str: '3,549.50' },
+      { x: 505, str: '83,000.00 Cr' },
+    ]),
+    makeLine(2, 80, [{ x: 118, str: 'Carried Forward   83,000.00 Cr' }]),
+    makeLine(2, 40, [{ x: 260, str: 'Page 2 of 3' }]),
+
+    // Page 3
+    makeLine(3, 775, [{ x: 30, str: 'BANK OF INDIA' }]),
+    makeLine(3, 750, [{ x: 118, str: 'Brought Forward   83,000.00 Cr' }]),
+    // Row 6 (POS debit)
+    makeLine(3, 720, [
+      { x: 24, str: '6.' },
+      { x: 56, str: '19-09-2026' },
+      { x: 118, str: 'POS/RELIANCE FRESH SUPERMARKET' },
+      { x: 372, str: '1,850.00' },
+      { x: 505, str: '81,150.00 Cr' },
+    ]),
+    // Row 7 (RTGS credit)
+    makeLine(3, 695, [
+      { x: 24, str: '7.' },
+      { x: 56, str: '24-09-2026' },
+      { x: 118, str: 'RTGS CR BKIDR520260924001122 CONSULTING FEE' },
+      { x: 305, str: 'BKIDR520260924001122' },
+      { x: 438, str: '25,000.00' },
+      { x: 505, str: '1,06,150.00 Cr' },
+    ]),
+    makeLine(3, 655, [{ x: 30, str: 'Closing Balance : 1,06,150.00 Cr' }]),
+    makeLine(3, 40, [{ x: 260, str: 'Page 3 of 3' }]),
+  ];
+
+  const res = parsePdfPositionedLines(lines, 'acc_boi', new Set(), undefined, 3);
+
+  assert.equal(res.diagnostics.detectedBank, 'BOI');
+  assert.equal(res.diagnostics.totalPages, 3);
+  assert.equal(res.diagnostics.pagesProcessed, 3);
+  assert.equal(res.rows.length, 7);
+  assert.equal(res.diagnostics.validCount, 7);
+  assert.equal(res.diagnostics.invalidCount, 0);
+  assert.equal(res.diagnostics.unrecognizedRows.length, 0);
+  assert.equal(
+    res.diagnostics.totalRowsDetected,
+    res.diagnostics.successfullyParsed + res.diagnostics.unrecognizedRows.length
+  );
+
+  assert.equal(res.rows[0].debit, 2450.5);
+  assert.ok(res.rows[0].originalNarration.includes('Order #4421'));
+  assert.equal(res.rows[1].credit, 78000);
+  assert.equal(res.rows[2].transactionType, 'ATM');
+  assert.equal(res.rows[3].debit, 24000);
+  assert.ok(res.rows[3].originalNarration.includes('LANDLORD RENT'));
+  assert.equal(res.rows[4].transactionType, 'CHEQUE');
+  assert.equal(res.rows[5].debit, 1850);
+  assert.equal(res.rows[6].credit, 25000);
+  assert.equal(res.rows[6].transactionType, 'RTGS');
+  assert.equal(res.diagnostics.balanceReconciliation.status, 'matched');
+  assert.equal(res.diagnostics.balanceReconciliation.closingBalance, 106150);
+  assert.equal(res.diagnostics.balanceReconciliation.discrepancy, 0);
+});
+
+// ---------------------------------------------------------------------------
+// 15. Bank of India (BOI) Mobile / Passbook Variant: Combined Amount + Dr/Cr
+// ---------------------------------------------------------------------------
+test('Bank of India (BOI) combined Amount + Dr/Cr PDF layout parses all rows accurately', () => {
+  const lines: PdfPositionedLine[] = [
+    makeLine(1, 770, [{ x: 30, str: 'BOI Mobile Passbook · BANK OF INDIA' }]),
+    makeLine(1, 755, [{ x: 30, str: 'IFSC: BKID0001024   Opening Balance 20,000.00 Cr' }]),
+    makeLine(1, 730, [
+      { x: 25, str: 'Date', width: 52 },
+      { x: 88, str: 'Particulars', width: 220 },
+      { x: 330, str: 'Amount', width: 65 },
+      { x: 405, str: 'Dr/Cr', width: 32 },
+      { x: 455, str: 'Balance', width: 75 },
+    ]),
+    makeLine(1, 705, [
+      { x: 25, str: '03/09/2026' },
+      { x: 88, str: 'UPI/624611223344/ZOMATO MEDIA' },
+      { x: 330, str: '620.00' },
+      { x: 405, str: 'DR' },
+      { x: 455, str: '19,380.00 Cr' },
+    ]),
+    makeLine(1, 685, [
+      { x: 25, str: '06/09/2026' },
+      { x: 88, str: 'IMPS/624999887766/CASHBACK CREDIT' },
+      { x: 330, str: '1,620.00' },
+      { x: 405, str: 'CR' },
+      { x: 455, str: '21,000.00 Cr' },
+    ]),
+    makeLine(1, 650, [{ x: 30, str: 'Closing Balance 21,000.00 Cr' }]),
+  ];
+
+  const res = parsePdfPositionedLines(lines, 'acc_boi_mob', new Set(), undefined, 1);
+
+  assert.equal(res.diagnostics.detectedBank, 'BOI');
+  assert.equal(res.rows.length, 2);
+  assert.equal(res.rows[0].debit, 620);
+  assert.equal(res.rows[1].credit, 1620);
+  assert.equal(res.diagnostics.balanceReconciliation.status, 'matched');
+});
+
+// ---------------------------------------------------------------------------
+// 16. Bank Detection Isolation (No Counterparty Pollution, Never Defaults to HDFC)
+//     & Manual Strategy Override
+// ---------------------------------------------------------------------------
+test('Bank detection ignores counterparty IFSCs in narrations, never defaults to HDFC, and respects manual override', () => {
+  const unknownBankLines: PdfPositionedLine[] = [
+    { pageNum: 1, y: 780, text: 'METRO URBAN COOPERATIVE BANK', items: [] },
+    { pageNum: 1, y: 760, text: 'Date Description Amount Balance', items: [] },
+    // Transaction narrations contain HDFC, SBI, and BOI counterparty IFSCs!
+    {
+      pageNum: 1,
+      y: 730,
+      text: '02/09/2026 UPI-HDFC BANK CREDIT CARD-HDFC0000240 -5,000.00 45,000.00',
+      items: [],
+    },
+    {
+      pageNum: 1,
+      y: 710,
+      text: '04/09/2026 UPI-RAJAT SONI-BKID0001024 +2,500.00 47,500.00',
+      items: [],
+    },
+    {
+      pageNum: 1,
+      y: 690,
+      text: '06/09/2026 UPI-ABHIGYAN-SBIN0004321 -1,500.00 46,000.00',
+      items: [],
+    },
+  ];
+
+  // Auto-detect must stay GENERIC — never misclassified as HDFC, SBI, or BOI!
+  const autoDetected = detectBankFromPdfLines(unknownBankLines);
+  assert.equal(autoDetected.bankCode, 'GENERIC');
+
+  // Even when parsed with no hint, detectedBank must be GENERIC (not HDFC)
+  const autoRes = parsePdfPositionedLines(unknownBankLines, 'acc_coop', new Set(), undefined, 1);
+  assert.equal(autoRes.diagnostics.detectedBank, 'GENERIC');
+  assert.equal(autoRes.rows.length, 3);
+
+  // Manual override (forceBankStrategy: true) must strictly honor user choice
+  const forcedRes = parsePdfPositionedLines(unknownBankLines, 'acc_coop', new Set(), 'BOI', 1, {
+    forceBankStrategy: true,
+  });
+  assert.equal(forcedRes.diagnostics.detectedBank, 'BOI');
+  assert.ok(forcedRes.diagnostics.strategyUsed.includes('Manual Override'));
+});
+
+// ---------------------------------------------------------------------------
+// 17. Balance-Only Guard: Running Balance Alone Is Never Mistaken for Txn Amount
+// ---------------------------------------------------------------------------
+test('Row containing only a running balance in balanceX is routed to unrecognizedRows instead of fabricating a transaction amount', () => {
+  const lines: PdfPositionedLine[] = [
+    makeLine(1, 770, [{ x: 30, str: 'BANK OF INDIA' }]),
+    makeLine(1, 745, [
+      { x: 25, str: 'Date', width: 52 },
+      { x: 90, str: 'Particulars', width: 200 },
+      { x: 350, str: 'Debit', width: 55 },
+      { x: 420, str: 'Credit', width: 55 },
+      { x: 500, str: 'Balance', width: 65 },
+    ]),
+    // Valid row 1
+    makeLine(1, 715, [
+      { x: 25, str: '01/09/2026' },
+      { x: 90, str: 'UPI/SWIGGY' },
+      { x: 350, str: '500.00' },
+      { x: 500, str: '19,500.00' },
+    ]),
+    // Broken row 2: has ONLY balance in balanceX (missing transaction amount!)
+    makeLine(1, 690, [
+      { x: 25, str: '02/09/2026' },
+      { x: 90, str: 'TRUNCATED ROW MISSING AMOUNT' },
+      { x: 500, str: '19,000.00' },
+    ]),
+  ];
+
+  const res = parsePdfPositionedLines(lines, 'acc_guard', new Set(), undefined, 1);
+  assert.equal(res.rows.length, 1);
+  assert.equal(res.rows[0].debit, 500);
+  assert.equal(res.diagnostics.unrecognizedRows.length, 1);
+  assert.equal(res.diagnostics.unrecognizedRows[0].pageNum, 1);
+  assert.ok(res.diagnostics.unrecognizedRows[0].rawText.includes('TRUNCATED ROW MISSING AMOUNT'));
+  assert.equal(
+    res.diagnostics.totalRowsDetected,
+    res.diagnostics.successfullyParsed + res.diagnostics.unrecognizedRows.length
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 18. OCR Output Normalization, Garbage Filtering & Low-Confidence Review Flagging
+// ---------------------------------------------------------------------------
+test('OCR normalization strips table borders without mutating amounts, rejects blank/garbage output, and flags low-confidence OCR rows for manual review', () => {
+  // Border glyphs stripped, Unicode apostrophe & minus normalized, amounts preserved intact
+  const cleaned = normalizeOcrLineText("│ 01 Sep ’26 │ UPI-Debit-624454175813-Abhigyan │ −₹2,000 │ ₹9.12 │");
+  assert.equal(cleaned, "01 Sep '26 UPI-Debit-624454175813-Abhigyan -₹2,000 ₹9.12");
+
+  // Blank / noise-only lines rejected
+  assert.equal(isUsableOcrLine(normalizeOcrLineText('│ ─────── │   |  '), 90), false);
+  assert.equal(isUsableOcrLine(normalizeOcrLineText('  a  '), 40), false);
+  assert.equal(isUsableOcrLine(normalizeOcrLineText('garbled noise'), 15), false);
+  assert.equal(isUsableOcrLine(cleaned, 82), true);
+
+  // Blank/garbage OCR output produces 0 transactions (never fabricates rows)
+  const emptyOcrRes = parsePdfPositionedLines([], 'acc_ocr_empty', new Set(), undefined, 2, {
+    extractionMethod: 'ocr',
+    pagesProcessed: 2,
+    ocrPagesProcessed: 2,
+    ocrAverageConfidence: 18,
+  });
+  assert.equal(emptyOcrRes.rows.length, 0);
+  assert.equal(emptyOcrRes.diagnostics.extractionMethod, 'ocr');
+  assert.ok(emptyOcrRes.diagnostics.parsingErrors.length > 0);
+
+  // Low-confidence OCR row (< 75) is flagged isUncertainOcr and deselected for manual review;
+  // high-confidence OCR row (>= 75) remains selected
+  const ocrLines: PdfPositionedLine[] = [
+    { pageNum: 1, y: 780, text: 'BANK OF INDIA', items: [], ocrConfidence: 92 },
+    { pageNum: 1, y: 750, text: 'Opening Balance 10,000.00 Cr', items: [], ocrConfidence: 90 },
+    {
+      pageNum: 1,
+      y: 720,
+      text: normalizeOcrLineText('│ 01/09/2026 │ UPI/DR/SWIGGY │ 500.00 DR │ 9,500.00 Cr │'),
+      items: [],
+      ocrConfidence: 88,
+    },
+    {
+      pageNum: 1,
+      y: 695,
+      text: normalizeOcrLineText('│ 03/09/2026 │ UPI/CR/REFUND │ 1,500.00 CR │ 11,000.00 Cr │'),
+      items: [],
+      ocrConfidence: 61,
+    },
+  ];
+  const ocrRes = parsePdfPositionedLines(ocrLines, 'acc_ocr', new Set(), undefined, 1, {
+    extractionMethod: 'ocr',
+    pagesProcessed: 1,
+    ocrPagesProcessed: 1,
+    ocrAverageConfidence: 83,
+  });
+
+  assert.equal(ocrRes.diagnostics.detectedBank, 'BOI');
+  assert.equal(ocrRes.diagnostics.extractionMethod, 'ocr');
+  assert.equal(ocrRes.diagnostics.ocrAverageConfidence, 83);
+  assert.equal(ocrRes.rows.length, 2);
+  assert.equal(ocrRes.rows[0].debit, 500);
+  assert.equal(ocrRes.rows[0].isUncertainOcr, false);
+  assert.equal(ocrRes.rows[0].selected, true);
+  assert.equal(ocrRes.rows[1].credit, 1500);
+  assert.equal(ocrRes.rows[1].ocrConfidence, 61);
+  assert.equal(ocrRes.rows[1].isUncertainOcr, true);
+  assert.equal(ocrRes.rows[1].selected, false);
+  assert.equal(ocrRes.diagnostics.balanceReconciliation.status, 'matched');
+
+  // Apostrophe date coverage in parseFlexibleDate
+  assert.equal(parseFlexibleDate("01 Sep '26"), '2026-09-01');
+  assert.equal(parseFlexibleDate("02 Sep ’26"), '2026-09-02');
 });
 
 async function run() {

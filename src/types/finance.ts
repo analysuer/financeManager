@@ -25,6 +25,8 @@ export type BankCode =
   | 'AXIS'
   | 'KOTAK'
   | 'PNB'
+  | 'SLICE'
+  | 'BOI'
   | 'GENERIC';
 
 export type AccountType = 'savings' | 'current' | 'credit' | 'other';
@@ -206,6 +208,8 @@ export interface ParsedRowPreview {
   matchReason?: string;
   pageNum?: number;
   rawRowText?: string;
+  ocrConfidence?: number;
+  isUncertainOcr?: boolean;
 }
 
 export interface UnrecognizedRow {
@@ -233,13 +237,18 @@ export interface ExtractionDiagnostics {
   fileType: 'pdf' | 'csv' | 'xlsx' | 'xls';
   detectedBank: BankCode;
   strategyUsed: string;
+  extractionMethod?: 'digital_text' | 'hybrid_ocr' | 'ocr' | 'tabular';
   totalPages: number;
+  pagesProcessed: number;
+  rawLinesExtracted: number;
   totalRowsDetected: number;
   successfullyParsed: number;
   validCount: number;
   invalidCount: number;
   skippedRows: number;
   duplicateCount: number;
+  ocrPagesProcessed?: number;
+  ocrAverageConfidence?: number;
   parsingErrors: string[];
   unrecognizedRows: UnrecognizedRow[];
   balanceReconciliation: BalanceReconciliation;
