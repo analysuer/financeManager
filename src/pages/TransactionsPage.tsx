@@ -18,11 +18,13 @@ import { db } from '../db/database';
 import type {
   BankAccount,
   Category,
+  ContactGroup,
   Entity,
   Transaction,
   TransactionFilterState,
 } from '../types/finance';
 import { approveReviewTransaction } from '../lib/engine/categorizationEngine';
+import { resolveTransactionEntity } from '../lib/engine/beneficiaryCore';
 import { formatDateDisplay, formatINR, isReviewQueueTx, isUncategorizedTx } from '../lib/utils';
 import { exportTransactionsToCsv, exportTransactionsToExcel } from '../lib/export/exporters';
 import { Card } from '../components/ui/card';
@@ -43,6 +45,7 @@ interface TransactionsPageProps {
   transactions: Transaction[];
   categories: Category[];
   entities: Entity[];
+  contactGroups?: ContactGroup[];
   filters: TransactionFilterState;
   onChangeFilters: (next: TransactionFilterState) => void;
   onResetFilters: () => void;
@@ -57,6 +60,7 @@ export function TransactionsPage({
   transactions,
   categories,
   entities,
+  contactGroups = [],
   filters,
   onChangeFilters,
   onResetFilters,
@@ -80,6 +84,7 @@ export function TransactionsPage({
   const accountMap = useMemo(() => new Map(accounts.map((a) => [a.id, a])), [accounts]);
   const categoryMap = useMemo(() => new Map(categories.map((c) => [c.id, c])), [categories]);
   const entityMap = useMemo(() => new Map(entities.map((e) => [e.id, e])), [entities]);
+  const groupMap = useMemo(() => new Map(contactGroups.map((g) => [g.id, g])), [contactGroups]);
 
   // Reset pagination to page 1 when filters change (including external chart drill-downs)
   useEffect(() => {
@@ -121,7 +126,12 @@ export function TransactionsPage({
         if (filters.transactionType !== 'all' && tx.transactionType !== filters.transactionType) {
           return false;
         }
-        if (filters.entityId !== 'all' && tx.entityId !== filters.entityId) return false;
+
+        const resolvedEnt = resolveTransactionEntity(tx, entities, entityMap);
+        if (filters.entityId !== 'all' && resolvedEnt?.id !== filters.entityId) return false;
+        if (filters.groupId && filters.groupId !== 'all' && resolvedEnt?.groupId !== filters.groupId) {
+          return false;
+        }
 
         if (filters.categoryId === 'uncategorized') {
           if (!isUncategorizedTx(tx)) return false;
@@ -139,10 +149,12 @@ export function TransactionsPage({
         if (maxAmt !== null && Number.isFinite(maxAmt) && amount > maxAmt) return false;
 
         if (searchLower) {
-          const entName = tx.entityId ? entityMap.get(tx.entityId)?.name || '' : '';
+          const entName = resolvedEnt?.name || '';
+          const groupName = resolvedEnt?.groupId ? groupMap.get(resolvedEnt.groupId)?.name || '' : '';
           const haystack = [
             tx.beneficiary,
             entName,
+            groupName,
             tx.description,
             tx.originalNarration,
             tx.upiId || '',
@@ -164,7 +176,7 @@ export function TransactionsPage({
         else if (sortKey === 'beneficiary') cmp = a.beneficiary.localeCompare(b.beneficiary);
         return sortDir === 'asc' ? cmp : -cmp;
       });
-  }, [transactions, filters, sortKey, sortDir, entityMap]);
+  }, [transactions, filters, sortKey, sortDir, entities, entityMap, groupMap]);
 
   const totals = useMemo(() => {
     let debit = 0;
@@ -430,10 +442,42 @@ export function TransactionsPage({
 
       {/* Contextual Summary & Bulk Actions Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
-        <div className="flex flex-wrap items-center gap-4">
+        <div className="flex flex-wrap items-center gap-3">
           <span className="font-medium text-foreground">
             {filteredTransactions.length.toLocaleString('en-IN')} transactions
           </span>
+          {filters.entityId !== 'all' && entityMap.get(filters.entityId) && (
+            <>
+              <span className="text-muted-foreground">·</span>
+              <span className="text-primary font-medium">
+                Beneficiary: {entityMap.get(filters.entityId)?.name}{' '}
+                <button
+                  type="button"
+                  onClick={() => updateFilter('entityId', 'all')}
+                  className="ml-1 text-muted-foreground hover:text-foreground cursor-pointer"
+                  aria-label="Clear beneficiary filter"
+                >
+                  ×
+                </button>
+              </span>
+            </>
+          )}
+          {filters.groupId && filters.groupId !== 'all' && groupMap.get(filters.groupId) && (
+            <>
+              <span className="text-muted-foreground">·</span>
+              <span className="text-primary font-medium">
+                Group: {groupMap.get(filters.groupId)?.name}{' '}
+                <button
+                  type="button"
+                  onClick={() => updateFilter('groupId', 'all')}
+                  className="ml-1 text-muted-foreground hover:text-foreground cursor-pointer"
+                  aria-label="Clear group filter"
+                >
+                  ×
+                </button>
+              </span>
+            </>
+          )}
           <span className="text-muted-foreground">·</span>
           <span className="text-muted-foreground">
             Debits:{' '}
@@ -571,7 +615,8 @@ export function TransactionsPage({
                   const suggestedCat = tx.suggestedCategoryId
                     ? categoryMap.get(tx.suggestedCategoryId)
                     : undefined;
-                  const ent = tx.entityId ? entityMap.get(tx.entityId) : undefined;
+                  const ent = resolveTransactionEntity(tx, entities, entityMap);
+                  const entGroup = ent?.groupId ? groupMap.get(ent.groupId) : undefined;
 
                   return (
                     <tr
@@ -615,6 +660,16 @@ export function TransactionsPage({
                         <div className="font-medium text-foreground">
                           {ent?.name || tx.beneficiary}
                         </div>
+                        {ent && ent.name.toLowerCase() !== tx.beneficiary.trim().toLowerCase() && (
+                          <div className="text-[11px] text-muted-foreground">
+                            Raw: {tx.beneficiary}
+                          </div>
+                        )}
+                        {entGroup && (
+                          <div className="text-[11px] text-primary">
+                            Group: {entGroup.name}
+                          </div>
+                        )}
                         {tx.upiId && (
                           <div className="font-mono text-[11px] text-muted-foreground">
                             {tx.upiId}

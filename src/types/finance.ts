@@ -133,10 +133,43 @@ export interface Entity {
   entityType: 'person' | 'merchant' | 'institution';
   aliases: string[];
   upiIds: string[];
+  accountIdentifiers?: string[];
+  groupId?: string;
   defaultCategoryId?: string;
   notes?: string;
   isDemo: boolean;
   createdAt: string;
+  updatedAt?: string;
+}
+
+export type ContactGroupType = 'family' | 'household' | 'business' | 'custom';
+
+export interface ContactGroup {
+  id: string;
+  name: string;
+  groupType: ContactGroupType;
+  notes?: string;
+  isDemo: boolean;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface EntityMergeRecord {
+  id: string;
+  targetEntityId: string;
+  targetNameBefore: string;
+  targetNameAfter: string;
+  createdNewTarget: boolean;
+  previousTargetSnapshot?: Entity;
+  removedSourceEntities: Entity[];
+  mergedUnlinkedLabels: string[];
+  addedAliases: string[];
+  addedUpiIds: string[];
+  addedAccountIdentifiers: string[];
+  affectedTransactions: Array<{ txId: string; previousEntityId?: string }>;
+  mergedAt: string;
+  undoneAt?: string;
+  isDemo: boolean;
 }
 
 export interface TransferSuggestion {
@@ -175,6 +208,7 @@ export interface TransactionFilterState {
   categoryId: string; // 'all' | 'uncategorized' | 'review' | categoryId
   search: string;
   entityId: string; // 'all' or entityId
+  groupId?: string; // 'all' or ContactGroup id
   dateFrom: string;
   dateTo: string;
   minAmount: string;
@@ -265,6 +299,8 @@ export interface BankLensBackup {
     categories: Category[];
     rules: CategorizationRule[];
     entities: Entity[];
+    contactGroups?: ContactGroup[];
+    entityMergeHistory?: EntityMergeRecord[];
     transferSuggestions: TransferSuggestion[];
     importBatches: ImportBatch[];
   };

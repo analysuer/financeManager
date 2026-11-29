@@ -20,6 +20,7 @@ import type {
   TransactionFilterState,
 } from '../types/finance';
 import { isLikelyMerchantName } from '../lib/parser/narrationParser';
+import { resolveTransactionEntity } from '../lib/engine/beneficiaryCore';
 import {
   formatCompactINR,
   formatDateDisplay,
@@ -104,13 +105,13 @@ export function AnalyticsPage({
     return Array.from(map.values()).sort((a, b) => b.spent - a.spent);
   }, [externalTxs, categoryMap]);
 
-  // 3. Person-wise vs Merchant-wise Spending
+  // 3. Person-wise vs Merchant-wise Spending (Consolidated through canonical beneficiary profiles)
   const { personSpending, merchantSpending } = useMemo(() => {
     const peopleMap = new Map<string, { name: string; entityId?: string; paid: number; received: number; count: number }>();
     const merchantMap = new Map<string, { name: string; entityId?: string; paid: number; count: number }>();
 
     for (const tx of externalTxs) {
-      const ent = tx.entityId ? entityMap.get(tx.entityId) : undefined;
+      const ent = resolveTransactionEntity(tx, entities, entityMap);
       const isPerson = ent ? ent.entityType === 'person' : !isLikelyMerchantName(tx.beneficiary);
       const label = ent?.name || tx.beneficiary || 'Unknown';
       const key = ent ? `ent:${ent.id}` : label.toLowerCase();
@@ -149,7 +150,7 @@ export function AnalyticsPage({
         .sort((a, b) => b.paid - a.paid)
         .slice(0, 8),
     };
-  }, [externalTxs, entityMap]);
+  }, [externalTxs, entities, entityMap]);
 
   // 4. Bank-wise Spending
   const bankSpending = useMemo(() => {
@@ -623,15 +624,20 @@ export function AnalyticsPage({
             <div className="divide-y divide-border border-t border-border text-xs">
               {highestTransactions.map((tx) => {
                 const cat = tx.categoryId ? categoryMap.get(tx.categoryId) : undefined;
+                const ent = resolveTransactionEntity(tx, entities, entityMap);
                 return (
                   <button
                     key={tx.id}
                     type="button"
-                    onClick={() => onDrillDown({ search: tx.beneficiary })}
+                    onClick={() =>
+                      ent ? onDrillDown({ entityId: ent.id }) : onDrillDown({ search: tx.beneficiary })
+                    }
                     className="flex w-full items-center justify-between gap-3 px-5 py-3 text-left transition-colors hover:bg-secondary/35 cursor-pointer"
                   >
                     <div className="min-w-0">
-                      <div className="truncate font-medium text-foreground">{tx.beneficiary}</div>
+                      <div className="truncate font-medium text-foreground">
+                        {ent?.name || tx.beneficiary}
+                      </div>
                       <div className="text-[11px] text-muted-foreground">
                         {formatDateDisplay(tx.date)} · {tx.bankName} · {cat?.name || 'Uncategorized'}
                       </div>

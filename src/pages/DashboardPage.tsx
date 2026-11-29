@@ -32,6 +32,7 @@ import {
   isUncategorizedTx,
   toIsoDate,
 } from '../lib/utils';
+import { computeConsolidatedTopBeneficiaries } from '../lib/engine/beneficiaryCore';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
@@ -74,7 +75,6 @@ export function DashboardPage({
   );
 
   const categoryMap = useMemo(() => new Map(categories.map((c) => [c.id, c])), [categories]);
-  const entityMap = useMemo(() => new Map(entities.map((e) => [e.id, e])), [entities]);
 
   const scopedTxs = useMemo(() => {
     return transactions.filter((tx) => {
@@ -175,23 +175,20 @@ export function DashboardPage({
     return Array.from(map.values()).sort((a, b) => b.spent - a.spent);
   }, [externalTxs]);
 
-  // 4. Top 10 Merchants / Persons by Payment Amount
+  // 4. Top 10 Merchants / Persons by Payment Amount (Consolidated across linked aliases & UPI IDs)
   const topPayees = useMemo(() => {
-    const map = new Map<string, { name: string; entityId?: string; amount: number; count: number }>();
-    for (const tx of externalTxs) {
-      if (tx.debit <= 0) continue;
-      const ent = tx.entityId ? entityMap.get(tx.entityId) : undefined;
-      const key = ent ? `ent:${ent.id}` : `ben:${tx.beneficiary.toLowerCase()}`;
-      const label = ent?.name || tx.beneficiary || 'Unknown';
-      const entry = map.get(key) || { name: label, entityId: ent?.id, amount: 0, count: 0 };
-      entry.amount += tx.debit;
-      entry.count += 1;
-      map.set(key, entry);
-    }
-    return Array.from(map.values())
-      .sort((a, b) => b.amount - a.amount)
-      .slice(0, 10);
-  }, [externalTxs, entityMap]);
+    return computeConsolidatedTopBeneficiaries(externalTxs, entities, {
+      direction: 'debit',
+      entityTypeFilter: 'all',
+      limit: 10,
+    }).map((item) => ({
+      name: item.name,
+      entityId: item.entityId,
+      amount: item.paid,
+      count: item.count,
+      aliasCount: item.aliasCount,
+    }));
+  }, [externalTxs, entities]);
 
   const handleMonthClick = (month: string) => {
     const [y, m] = month.split('-').map(Number);
@@ -714,7 +711,9 @@ export function DashboardPage({
         <CardHeader className="flex flex-row items-center justify-between">
           <div>
             <CardTitle>Top 10 Merchants &amp; Persons by Spend</CardTitle>
-            <CardDescription>Click any recipient to open their matching transactions</CardDescription>
+            <CardDescription>
+              Consolidated across merged aliases and UPI IDs · Click any recipient to open matching transactions
+            </CardDescription>
           </div>
           <Button variant="ghost" size="sm" onClick={() => onNavigate('people')}>
             People &amp; Merchants

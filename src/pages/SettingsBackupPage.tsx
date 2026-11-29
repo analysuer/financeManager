@@ -20,6 +20,7 @@ import type {
   BankLensBackup,
   CategorizationRule,
   Category,
+  ContactGroup,
   Entity,
   ImportBatch,
   Transaction,
@@ -48,6 +49,7 @@ interface SettingsBackupPageProps {
   categories: Category[];
   rules: CategorizationRule[];
   entities: Entity[];
+  contactGroups?: ContactGroup[];
   importBatches: ImportBatch[];
   isDemoMode: boolean;
 }
@@ -58,6 +60,7 @@ export function SettingsBackupPage({
   categories,
   rules,
   entities,
+  contactGroups = [],
   importBatches,
   isDemoMode,
 }: SettingsBackupPageProps) {
@@ -142,13 +145,14 @@ export function SettingsBackupPage({
           <PWAInstallButton />
         </CardHeader>
         <CardContent>
-          <div className="grid grid-cols-2 divide-y divide-border rounded-md border border-border bg-secondary/20 sm:grid-cols-3 lg:grid-cols-6 lg:divide-x lg:divide-y-0">
+          <div className="grid grid-cols-2 divide-y divide-border rounded-md border border-border bg-secondary/20 sm:grid-cols-4 lg:grid-cols-7 lg:divide-x lg:divide-y-0">
             {[
               { label: 'Accounts', val: accounts.length },
               { label: 'Transactions', val: transactions.length },
               { label: 'Categories', val: categories.length },
               { label: 'Rules', val: rules.length },
               { label: 'People & Merchants', val: entities.length },
+              { label: 'Contact Groups', val: contactGroups.length },
               { label: 'Import Batches', val: importBatches.length },
             ].map((stat) => (
               <div key={stat.label} className="p-3.5 text-center">
@@ -168,7 +172,7 @@ export function SettingsBackupPage({
           <CardHeader>
             <CardTitle>Full Application Backup &amp; Restore</CardTitle>
             <CardDescription>
-              Export or restore your entire BankLens workspace (accounts, transactions, rules, categories, and people aliases) as a portable JSON file.
+              Export or restore your entire BankLens workspace (accounts, transactions, rules, categories, beneficiary aliases, family groups, and merge history) as a portable JSON file.
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-wrap items-center gap-3">

@@ -5,7 +5,9 @@ import type {
   BankLensBackup,
   CategorizationRule,
   Category,
+  ContactGroup,
   Entity,
+  EntityMergeRecord,
   ImportBatch,
   Transaction,
   TransferSuggestion,
@@ -38,6 +40,8 @@ export class BankLensDB extends Dexie {
   categories!: Table<Category, string>;
   rules!: Table<CategorizationRule, string>;
   entities!: Table<Entity, string>;
+  contactGroups!: Table<ContactGroup, string>;
+  entityMergeHistory!: Table<EntityMergeRecord, string>;
   transferSuggestions!: Table<TransferSuggestion, string>;
   importBatches!: Table<ImportBatch, string>;
   appMeta!: Table<AppMetaRecord, string>;
@@ -51,6 +55,19 @@ export class BankLensDB extends Dexie {
       categories: 'id, name, type, isDefault',
       rules: 'id, matchField, categoryId, enabled, confidence',
       entities: 'id, name, entityType, isDemo',
+      transferSuggestions: 'id, debitTxId, creditTxId, status',
+      importBatches: 'id, accountId, importedAt',
+      appMeta: 'key',
+    });
+    this.version(2).stores({
+      accounts: 'id, bankName, bankCode, customName, isDemo',
+      transactions:
+        'id, accountId, bankName, date, categoryId, entityId, isInternalTransfer, dedupeHash, importBatchId, isDemo, categoryConfidence',
+      categories: 'id, name, type, isDefault',
+      rules: 'id, matchField, categoryId, enabled, confidence',
+      entities: 'id, name, entityType, groupId, isDemo',
+      contactGroups: 'id, name, isDemo',
+      entityMergeHistory: 'id, targetEntityId, mergedAt, undoneAt',
       transferSuggestions: 'id, debitTxId, creditTxId, status',
       importBatches: 'id, accountId, importedAt',
       appMeta: 'key',
@@ -77,13 +94,14 @@ export async function setAppMode(mode: 'demo' | 'live'): Promise<void> {
 }
 
 export async function hasDemoRecords(): Promise<boolean> {
-  const [demoAcc, demoTx, demoEnt, demoRule] = await Promise.all([
+  const [demoAcc, demoTx, demoEnt, demoGroups, demoRule] = await Promise.all([
     db.accounts.filter((a) => Boolean(a.isDemo)).count(),
     db.transactions.filter((t) => Boolean(t.isDemo)).count(),
     db.entities.filter((e) => Boolean(e.isDemo)).count(),
+    db.contactGroups.filter((g) => Boolean(g.isDemo)).count(),
     db.rules.filter((r) => r.id.startsWith('rule_demo_')).count(),
   ]);
-  return demoAcc > 0 || demoTx > 0 || demoEnt > 0 || demoRule > 0;
+  return demoAcc > 0 || demoTx > 0 || demoEnt > 0 || demoGroups > 0 || demoRule > 0;
 }
 
 export async function clearDemoDataOnly(): Promise<void> {
@@ -93,6 +111,8 @@ export async function clearDemoDataOnly(): Promise<void> {
       db.accounts,
       db.transactions,
       db.entities,
+      db.contactGroups,
+      db.entityMergeHistory,
       db.rules,
       db.transferSuggestions,
       db.importBatches,
@@ -102,11 +122,15 @@ export async function clearDemoDataOnly(): Promise<void> {
       const demoAccounts = await db.accounts.filter((a) => Boolean(a.isDemo)).primaryKeys();
       const demoTxs = await db.transactions.filter((t) => Boolean(t.isDemo)).primaryKeys();
       const demoEntities = await db.entities.filter((e) => Boolean(e.isDemo)).primaryKeys();
+      const demoGroups = await db.contactGroups.filter((g) => Boolean(g.isDemo)).primaryKeys();
+      const demoMerges = await db.entityMergeHistory.filter((m) => Boolean(m.isDemo)).primaryKeys();
       const demoRules = await db.rules.filter((r) => r.id.startsWith('rule_demo_')).primaryKeys();
 
       await db.accounts.bulkDelete(demoAccounts);
       await db.transactions.bulkDelete(demoTxs);
       await db.entities.bulkDelete(demoEntities);
+      await db.contactGroups.bulkDelete(demoGroups);
+      await db.entityMergeHistory.bulkDelete(demoMerges);
       await db.rules.bulkDelete(demoRules);
 
       // Remove transfer suggestions pointing to deleted demo transactions or missing transactions
@@ -131,6 +155,8 @@ export async function resetAllData(): Promise<void> {
       db.categories,
       db.rules,
       db.entities,
+      db.contactGroups,
+      db.entityMergeHistory,
       db.transferSuggestions,
       db.importBatches,
       db.appMeta,
@@ -141,9 +167,12 @@ export async function resetAllData(): Promise<void> {
       await db.categories.clear();
       await db.rules.clear();
       await db.entities.clear();
+      await db.contactGroups.clear();
+      await db.entityMergeHistory.clear();
       await db.transferSuggestions.clear();
       await db.importBatches.clear();
       await db.categories.bulkPut(DEFAULT_CATEGORIES);
+      await db.appMeta.delete('dismissedDuplicatePairs');
       await db.appMeta.put({ key: 'mode', value: 'live' });
       await db.appMeta.put({ key: 'initialized', value: true });
     }
@@ -157,6 +186,8 @@ export async function exportFullBackup(): Promise<BankLensBackup> {
     categories,
     rules,
     entities,
+    contactGroups,
+    entityMergeHistory,
     transferSuggestions,
     importBatches,
     mode,
@@ -166,6 +197,8 @@ export async function exportFullBackup(): Promise<BankLensBackup> {
     db.categories.toArray(),
     db.rules.toArray(),
     db.entities.toArray(),
+    db.contactGroups.toArray(),
+    db.entityMergeHistory.toArray(),
     db.transferSuggestions.toArray(),
     db.importBatches.toArray(),
     getAppMode(),
@@ -173,7 +206,7 @@ export async function exportFullBackup(): Promise<BankLensBackup> {
 
   return {
     app: 'BankLens',
-    version: 1,
+    version: 2,
     exportedAt: new Date().toISOString(),
     mode,
     data: {
@@ -182,6 +215,8 @@ export async function exportFullBackup(): Promise<BankLensBackup> {
       categories,
       rules,
       entities,
+      contactGroups,
+      entityMergeHistory,
       transferSuggestions,
       importBatches,
     },
@@ -230,6 +265,13 @@ export async function restoreFullBackup(backup: BankLensBackup): Promise<void> {
   let entities = safeArray<Entity>(rawData.entities, 'entities').filter(
     (e) => e && typeof e.id === 'string' && typeof e.name === 'string'
   );
+  let contactGroups = safeArray<ContactGroup>(rawData.contactGroups, 'contactGroups').filter(
+    (g) => g && typeof g.id === 'string' && typeof g.name === 'string'
+  );
+  let entityMergeHistory = safeArray<EntityMergeRecord>(
+    rawData.entityMergeHistory,
+    'entityMergeHistory'
+  ).filter((m) => m && typeof m.id === 'string' && typeof m.targetEntityId === 'string');
   let transferSuggestions = safeArray<TransferSuggestion>(
     rawData.transferSuggestions,
     'transferSuggestions'
@@ -248,6 +290,8 @@ export async function restoreFullBackup(backup: BankLensBackup): Promise<void> {
     accounts = accounts.filter((a) => !a.isDemo);
     transactions = transactions.filter((t) => !t.isDemo);
     entities = entities.filter((e) => !e.isDemo);
+    contactGroups = contactGroups.filter((g) => !g.isDemo);
+    entityMergeHistory = entityMergeHistory.filter((m) => !m.isDemo);
     rules = rules.filter((r) => !r.id.startsWith('rule_demo_'));
     const validTxIds = new Set(transactions.map((t) => t.id));
     transferSuggestions = transferSuggestions.filter(
@@ -263,6 +307,8 @@ export async function restoreFullBackup(backup: BankLensBackup): Promise<void> {
       db.categories,
       db.rules,
       db.entities,
+      db.contactGroups,
+      db.entityMergeHistory,
       db.transferSuggestions,
       db.importBatches,
       db.appMeta,
@@ -273,6 +319,8 @@ export async function restoreFullBackup(backup: BankLensBackup): Promise<void> {
       await db.categories.clear();
       await db.rules.clear();
       await db.entities.clear();
+      await db.contactGroups.clear();
+      await db.entityMergeHistory.clear();
       await db.transferSuggestions.clear();
       await db.importBatches.clear();
 
@@ -285,6 +333,8 @@ export async function restoreFullBackup(backup: BankLensBackup): Promise<void> {
       if (transactions.length > 0) await db.transactions.bulkPut(transactions);
       if (rules.length > 0) await db.rules.bulkPut(rules);
       if (entities.length > 0) await db.entities.bulkPut(entities);
+      if (contactGroups.length > 0) await db.contactGroups.bulkPut(contactGroups);
+      if (entityMergeHistory.length > 0) await db.entityMergeHistory.bulkPut(entityMergeHistory);
       if (transferSuggestions.length > 0) {
         await db.transferSuggestions.bulkPut(transferSuggestions);
       }

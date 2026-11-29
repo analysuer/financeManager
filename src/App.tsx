@@ -28,6 +28,7 @@ const DEFAULT_FILTERS: TransactionFilterState = {
   categoryId: 'all',
   search: '',
   entityId: 'all',
+  groupId: 'all',
   dateFrom: '',
   dateTo: '',
   minAmount: '',
@@ -93,9 +94,20 @@ export default function App() {
   const categories = useLiveQuery(() => db.categories.toArray(), [], []);
   const rules = useLiveQuery(() => db.rules.toArray(), [], []);
   const entities = useLiveQuery(() => db.entities.toArray(), [], []);
+  const contactGroups = useLiveQuery(() => db.contactGroups.toArray(), [], []);
+  const mergeHistory = useLiveQuery(() => db.entityMergeHistory.toArray(), [], []);
   const transferSuggestions = useLiveQuery(() => db.transferSuggestions.toArray(), [], []);
   const importBatches = useLiveQuery(() => db.importBatches.toArray(), [], []);
   const modeRecord = useLiveQuery(() => db.appMeta.get('mode'), []);
+  const dismissedDupRecord = useLiveQuery(() => db.appMeta.get('dismissedDuplicatePairs'), []);
+
+  const dismissedDuplicatePairs = useMemo(
+    () =>
+      new Set<string>(
+        Array.isArray(dismissedDupRecord?.value) ? (dismissedDupRecord.value as string[]) : []
+      ),
+    [dismissedDupRecord]
+  );
 
   const isDemoMode = useMemo(() => {
     if (modeRecord?.value === 'live') return false;
@@ -242,6 +254,7 @@ export default function App() {
                 transactions={transactions}
                 categories={categories}
                 entities={entities}
+                contactGroups={contactGroups}
                 filters={txFilters}
                 onChangeFilters={setTxFilters}
                 onResetFilters={() =>
@@ -284,6 +297,9 @@ export default function App() {
                 transactions={transactions}
                 categories={categories}
                 entities={entities}
+                contactGroups={contactGroups}
+                mergeHistory={mergeHistory}
+                dismissedDuplicatePairs={dismissedDuplicatePairs}
                 isDemoMode={isDemoMode}
                 onDrillDown={handleDrillDown}
               />
@@ -315,6 +331,7 @@ export default function App() {
                 categories={categories}
                 rules={rules}
                 entities={entities}
+                contactGroups={contactGroups}
                 importBatches={importBatches}
                 isDemoMode={isDemoMode}
               />

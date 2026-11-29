@@ -2,6 +2,7 @@ import Papa from 'papaparse';
 import * as XLSX from 'xlsx';
 import type { BankAccount, Category, Entity, Transaction } from '../../types/finance';
 import { exportFullBackup } from '../../db/database';
+import { resolveTransactionEntity } from '../engine/beneficiaryCore';
 import { downloadBlob } from '../utils';
 
 function buildExportRows(
@@ -17,7 +18,7 @@ function buildExportRows(
   return transactions.map((tx) => {
     const acc = accountMap.get(tx.accountId);
     const cat = tx.categoryId ? categoryMap.get(tx.categoryId) : undefined;
-    const ent = tx.entityId ? entityMap.get(tx.entityId) : undefined;
+    const ent = resolveTransactionEntity(tx, entities, entityMap);
     return {
       Date: tx.date,
       Bank: tx.bankName,
