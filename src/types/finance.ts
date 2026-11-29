@@ -1,0 +1,223 @@
+export type NavPage =
+  | 'dashboard'
+  | 'transactions'
+  | 'import'
+  | 'accounts'
+  | 'categories'
+  | 'people'
+  | 'transfers'
+  | 'analytics'
+  | 'settings';
+
+export type DateRangePreset =
+  | 'this_month'
+  | 'last_month'
+  | '3_months'
+  | '6_months'
+  | 'this_year'
+  | 'all_time'
+  | 'custom';
+
+export type BankCode =
+  | 'HDFC'
+  | 'SBI'
+  | 'ICICI'
+  | 'AXIS'
+  | 'KOTAK'
+  | 'PNB'
+  | 'GENERIC';
+
+export type AccountType = 'savings' | 'current' | 'credit' | 'other';
+
+export interface BankAccount {
+  id: string;
+  bankName: string;
+  bankCode: BankCode;
+  customName: string;
+  accountNumberMasked: string;
+  accountType: AccountType;
+  openingBalance: number;
+  color: string;
+  isDemo: boolean;
+  createdAt: string;
+}
+
+export type TransactionType =
+  | 'UPI'
+  | 'NEFT'
+  | 'IMPS'
+  | 'RTGS'
+  | 'CARD'
+  | 'ATM'
+  | 'AUTO_DEBIT'
+  | 'CHEQUE'
+  | 'CASH'
+  | 'INTEREST'
+  | 'CHARGES'
+  | 'OTHER';
+
+export type CategoryConfidence = 'manual' | 'high' | 'review' | 'uncategorized';
+
+export interface Transaction {
+  id: string;
+  accountId: string;
+  bankName: string;
+  date: string; // YYYY-MM-DD
+  valueDate?: string;
+  originalNarration: string; // Immutable original text from imported statement
+  description: string; // User-editable display description
+  normalizedNarration: string;
+  beneficiary: string;
+  upiId?: string;
+  referenceNo?: string;
+  entityId?: string;
+  debit: number;
+  credit: number;
+  balance?: number;
+  transactionType: TransactionType;
+  categoryId?: string;
+  subcategory?: string;
+  categoryConfidence: CategoryConfidence;
+  confidenceScore?: number; // 0-100 calibrated match confidence
+  matchReason?: string;
+  suggestedCategoryId?: string;
+  suggestedRuleId?: string;
+  isInternalTransfer: boolean;
+  transferPairId?: string;
+  notes?: string;
+  dedupeHash: string;
+  importBatchId?: string;
+  isDemo: boolean;
+  createdAt: string;
+}
+
+export interface Category {
+  id: string;
+  name: string;
+  subcategories: string[];
+  type: 'expense' | 'income' | 'transfer' | 'both';
+  color: string;
+  isDefault: boolean;
+}
+
+export type RuleMatchField =
+  | 'beneficiary'
+  | 'upiId'
+  | 'normalizedNarration'
+  | 'referenceNo'
+  | 'any';
+
+export type RuleMatchType = 'exact' | 'contains' | 'startsWith' | 'regex';
+
+export interface CategorizationRule {
+  id: string;
+  name: string;
+  matchField: RuleMatchField;
+  matchType: RuleMatchType;
+  pattern: string;
+  transactionDirection: 'all' | 'debit' | 'credit';
+  categoryId: string;
+  subcategory?: string;
+  confidence: 'high' | 'review';
+  isPersonRule: boolean;
+  enabled: boolean;
+  hitCount: number;
+  createdAt: string;
+}
+
+export interface Entity {
+  id: string;
+  name: string;
+  entityType: 'person' | 'merchant' | 'institution';
+  aliases: string[];
+  upiIds: string[];
+  defaultCategoryId?: string;
+  notes?: string;
+  isDemo: boolean;
+  createdAt: string;
+}
+
+export interface TransferSuggestion {
+  id: string;
+  debitTxId: string;
+  creditTxId: string;
+  amount: number;
+  dateDiffDays: number;
+  matchScore: number;
+  matchReasons: string[];
+  status: 'pending' | 'confirmed' | 'rejected';
+  createdAt: string;
+}
+
+export interface ImportBatch {
+  id: string;
+  fileName: string;
+  fileType: 'pdf' | 'xlsx' | 'xls' | 'csv';
+  accountId: string;
+  bankPreset: BankCode;
+  totalRows: number;
+  importedRows: number;
+  duplicateRows: number;
+  importedAt: string;
+}
+
+export interface AppMetaRecord {
+  key: string;
+  value: unknown;
+}
+
+export interface TransactionFilterState {
+  accountId: string; // 'all' or account id
+  bankName: string; // 'all' or bankName
+  direction: 'all' | 'debit' | 'credit';
+  categoryId: string; // 'all' | 'uncategorized' | 'review' | categoryId
+  search: string;
+  entityId: string; // 'all' or entityId
+  dateFrom: string;
+  dateTo: string;
+  minAmount: string;
+  maxAmount: string;
+  includeInternalTransfers: boolean;
+  transactionType: string; // 'all' or TransactionType
+}
+
+export interface ParsedRowPreview {
+  tempId: string;
+  date: string;
+  valueDate?: string;
+  originalNarration: string;
+  description: string;
+  beneficiary: string;
+  upiId?: string;
+  referenceNo?: string;
+  debit: number;
+  credit: number;
+  balance?: number;
+  transactionType: TransactionType;
+  dedupeHash: string;
+  isDuplicate: boolean;
+  selected: boolean;
+  validationErrors: string[];
+  categoryId?: string;
+  suggestedCategoryId?: string;
+  suggestedRuleId?: string;
+  categoryConfidence: CategoryConfidence;
+  confidenceScore?: number;
+  matchReason?: string;
+}
+
+export interface BankLensBackup {
+  app: 'BankLens';
+  version: number;
+  exportedAt: string;
+  mode: 'demo' | 'live';
+  data: {
+    accounts: BankAccount[];
+    transactions: Transaction[];
+    categories: Category[];
+    rules: CategorizationRule[];
+    entities: Entity[];
+    transferSuggestions: TransferSuggestion[];
+    importBatches: ImportBatch[];
+  };
+}

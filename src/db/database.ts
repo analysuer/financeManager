@@ -1,0 +1,298 @@
+import Dexie, { type Table } from 'dexie';
+import type {
+  AppMetaRecord,
+  BankAccount,
+  BankLensBackup,
+  CategorizationRule,
+  Category,
+  Entity,
+  ImportBatch,
+  Transaction,
+  TransferSuggestion,
+} from '../types/finance';
+
+export const DEFAULT_CATEGORIES: Category[] = [
+  { id: 'cat_food', name: 'Food', subcategories: ['Dining Out', 'Food Delivery', 'Groceries', 'Coffee & Snacks'], type: 'expense', color: '#ea580c', isDefault: true },
+  { id: 'cat_shopping', name: 'Shopping', subcategories: ['Online Retail', 'Apparel', 'Electronics', 'Home Goods'], type: 'expense', color: '#7c3aed', isDefault: true },
+  { id: 'cat_travel', name: 'Travel', subcategories: ['Cabs & Auto', 'Flights', 'Trains & Metro', 'Hotels'], type: 'expense', color: '#0284c7', isDefault: true },
+  { id: 'cat_bills', name: 'Bills', subcategories: ['Electricity', 'Broadband & Wi-Fi', 'Mobile Recharge', 'Water & Gas', 'DTH & Subscriptions'], type: 'expense', color: '#0d9488', isDefault: true },
+  { id: 'cat_rent', name: 'Rent', subcategories: ['House Rent', 'Maintenance', 'Security Deposit'], type: 'expense', color: '#b45309', isDefault: true },
+  { id: 'cat_fuel', name: 'Fuel', subcategories: ['Petrol', 'Diesel', 'EV Charging', 'FASTag'], type: 'expense', color: '#ca8a04', isDefault: true },
+  { id: 'cat_healthcare', name: 'Healthcare', subcategories: ['Pharmacy', 'Doctor Consultation', 'Diagnostics', 'Health Insurance'], type: 'expense', color: '#e11d48', isDefault: true },
+  { id: 'cat_education', name: 'Education', subcategories: ['Courses', 'Books', 'Tuition Fees', 'Certifications'], type: 'expense', color: '#4f46e5', isDefault: true },
+  { id: 'cat_personal', name: 'Personal', subcategories: ['Grooming', 'Fitness', 'Gifts', 'Peer Transfers'], type: 'both', color: '#db2777', isDefault: true },
+  { id: 'cat_family', name: 'Family', subcategories: ['Parents Support', 'Household', 'Family Transfers'], type: 'both', color: '#0891b2', isDefault: true },
+  { id: 'cat_entertainment', name: 'Entertainment', subcategories: ['Movies', 'Streaming', 'Events', 'Gaming'], type: 'expense', color: '#9333ea', isDefault: true },
+  { id: 'cat_emi', name: 'EMI', subcategories: ['Home Loan', 'Car Loan', 'Personal Loan', 'Credit Card Bill'], type: 'expense', color: '#dc2626', isDefault: true },
+  { id: 'cat_investment', name: 'Investment', subcategories: ['Mutual Funds / SIP', 'Stocks', 'Fixed Deposit', 'PPF / NPS', 'Gold'], type: 'both', color: '#059669', isDefault: true },
+  { id: 'cat_salary', name: 'Salary', subcategories: ['Monthly Salary', 'Bonus', 'Reimbursement'], type: 'income', color: '#16a34a', isDefault: true },
+  { id: 'cat_business', name: 'Business Income', subcategories: ['Freelance', 'Consulting', 'Client Invoice', 'Dividends & Interest'], type: 'income', color: '#15803d', isDefault: true },
+  { id: 'cat_charges', name: 'Bank Charges', subcategories: ['SMS & Debit Card Fee', 'Minimum Balance Fee', 'GST / Service Charge', 'Forex Markup'], type: 'expense', color: '#64748b', isDefault: true },
+  { id: 'cat_transfer', name: 'Internal Transfer', subcategories: ['Self Account Transfer', 'Savings Sweep'], type: 'transfer', color: '#475569', isDefault: true },
+  { id: 'cat_others', name: 'Others', subcategories: ['Miscellaneous', 'Refunds', 'Cash Withdrawal'], type: 'both', color: '#94a3b8', isDefault: true },
+];
+
+export class BankLensDB extends Dexie {
+  accounts!: Table<BankAccount, string>;
+  transactions!: Table<Transaction, string>;
+  categories!: Table<Category, string>;
+  rules!: Table<CategorizationRule, string>;
+  entities!: Table<Entity, string>;
+  transferSuggestions!: Table<TransferSuggestion, string>;
+  importBatches!: Table<ImportBatch, string>;
+  appMeta!: Table<AppMetaRecord, string>;
+
+  constructor() {
+    super('BankLensLocalDB');
+    this.version(1).stores({
+      accounts: 'id, bankName, bankCode, customName, isDemo',
+      transactions:
+        'id, accountId, bankName, date, categoryId, entityId, isInternalTransfer, dedupeHash, importBatchId, isDemo, categoryConfidence',
+      categories: 'id, name, type, isDefault',
+      rules: 'id, matchField, categoryId, enabled, confidence',
+      entities: 'id, name, entityType, isDemo',
+      transferSuggestions: 'id, debitTxId, creditTxId, status',
+      importBatches: 'id, accountId, importedAt',
+      appMeta: 'key',
+    });
+  }
+}
+
+export const db = new BankLensDB();
+
+export async function ensureDefaultCategories(): Promise<void> {
+  const existingCount = await db.categories.count();
+  if (existingCount === 0) {
+    await db.categories.bulkPut(DEFAULT_CATEGORIES);
+  }
+}
+
+export async function getAppMode(): Promise<'demo' | 'live'> {
+  const record = await db.appMeta.get('mode');
+  return record?.value === 'live' ? 'live' : 'demo';
+}
+
+export async function setAppMode(mode: 'demo' | 'live'): Promise<void> {
+  await db.appMeta.put({ key: 'mode', value: mode });
+}
+
+export async function hasDemoRecords(): Promise<boolean> {
+  const [demoAcc, demoTx, demoEnt, demoRule] = await Promise.all([
+    db.accounts.filter((a) => Boolean(a.isDemo)).count(),
+    db.transactions.filter((t) => Boolean(t.isDemo)).count(),
+    db.entities.filter((e) => Boolean(e.isDemo)).count(),
+    db.rules.filter((r) => r.id.startsWith('rule_demo_')).count(),
+  ]);
+  return demoAcc > 0 || demoTx > 0 || demoEnt > 0 || demoRule > 0;
+}
+
+export async function clearDemoDataOnly(): Promise<void> {
+  await db.transaction(
+    'rw',
+    [
+      db.accounts,
+      db.transactions,
+      db.entities,
+      db.rules,
+      db.transferSuggestions,
+      db.importBatches,
+      db.appMeta,
+    ],
+    async () => {
+      const demoAccounts = await db.accounts.filter((a) => Boolean(a.isDemo)).primaryKeys();
+      const demoTxs = await db.transactions.filter((t) => Boolean(t.isDemo)).primaryKeys();
+      const demoEntities = await db.entities.filter((e) => Boolean(e.isDemo)).primaryKeys();
+      const demoRules = await db.rules.filter((r) => r.id.startsWith('rule_demo_')).primaryKeys();
+
+      await db.accounts.bulkDelete(demoAccounts);
+      await db.transactions.bulkDelete(demoTxs);
+      await db.entities.bulkDelete(demoEntities);
+      await db.rules.bulkDelete(demoRules);
+
+      // Remove transfer suggestions pointing to deleted demo transactions or missing transactions
+      const remainingTxIds = new Set(await db.transactions.toCollection().primaryKeys());
+      const staleSuggestions = await db.transferSuggestions
+        .filter((s) => !remainingTxIds.has(s.debitTxId) || !remainingTxIds.has(s.creditTxId))
+        .primaryKeys();
+      await db.transferSuggestions.bulkDelete(staleSuggestions);
+
+      await db.appMeta.put({ key: 'mode', value: 'live' });
+      await db.appMeta.put({ key: 'initialized', value: true });
+    }
+  );
+}
+
+export async function resetAllData(): Promise<void> {
+  await db.transaction(
+    'rw',
+    [
+      db.accounts,
+      db.transactions,
+      db.categories,
+      db.rules,
+      db.entities,
+      db.transferSuggestions,
+      db.importBatches,
+      db.appMeta,
+    ],
+    async () => {
+      await db.accounts.clear();
+      await db.transactions.clear();
+      await db.categories.clear();
+      await db.rules.clear();
+      await db.entities.clear();
+      await db.transferSuggestions.clear();
+      await db.importBatches.clear();
+      await db.categories.bulkPut(DEFAULT_CATEGORIES);
+      await db.appMeta.put({ key: 'mode', value: 'live' });
+      await db.appMeta.put({ key: 'initialized', value: true });
+    }
+  );
+}
+
+export async function exportFullBackup(): Promise<BankLensBackup> {
+  const [
+    accounts,
+    transactions,
+    categories,
+    rules,
+    entities,
+    transferSuggestions,
+    importBatches,
+    mode,
+  ] = await Promise.all([
+    db.accounts.toArray(),
+    db.transactions.toArray(),
+    db.categories.toArray(),
+    db.rules.toArray(),
+    db.entities.toArray(),
+    db.transferSuggestions.toArray(),
+    db.importBatches.toArray(),
+    getAppMode(),
+  ]);
+
+  return {
+    app: 'BankLens',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    mode,
+    data: {
+      accounts,
+      transactions,
+      categories,
+      rules,
+      entities,
+      transferSuggestions,
+      importBatches,
+    },
+  };
+}
+
+export async function restoreFullBackup(backup: BankLensBackup): Promise<void> {
+  if (!backup || typeof backup !== 'object' || backup.app !== 'BankLens' || !backup.data || typeof backup.data !== 'object') {
+    throw new Error('Invalid BankLens backup file format.');
+  }
+
+  const rawData = backup.data as Partial<BankLensBackup['data']>;
+  const safeArray = <T>(val: unknown, name: string): T[] => {
+    if (val === undefined || val === null) return [];
+    if (!Array.isArray(val)) {
+      throw new Error(`Corrupted backup file: "${name}" must be a list.`);
+    }
+    return val as T[];
+  };
+
+  let accounts = safeArray<BankAccount>(rawData.accounts, 'accounts').filter(
+    (a) => a && typeof a.id === 'string' && typeof a.customName === 'string'
+  );
+  let transactions = safeArray<Transaction>(rawData.transactions, 'transactions')
+    .filter(
+      (t) =>
+        t &&
+        typeof t.id === 'string' &&
+        typeof t.accountId === 'string' &&
+        typeof t.date === 'string' &&
+        typeof t.originalNarration === 'string'
+    )
+    .map((t) => ({
+      ...t,
+      debit: Number.isFinite(Number(t.debit)) ? Math.max(0, Number(t.debit)) : 0,
+      credit: Number.isFinite(Number(t.credit)) ? Math.max(0, Number(t.credit)) : 0,
+      isInternalTransfer: Boolean(t.isInternalTransfer),
+      isDemo: Boolean(t.isDemo),
+    }));
+  const categories = safeArray<Category>(rawData.categories, 'categories').filter(
+    (c) => c && typeof c.id === 'string' && typeof c.name === 'string'
+  );
+  let rules = safeArray<CategorizationRule>(rawData.rules, 'rules').filter(
+    (r) => r && typeof r.id === 'string' && typeof r.pattern === 'string' && typeof r.categoryId === 'string'
+  );
+  let entities = safeArray<Entity>(rawData.entities, 'entities').filter(
+    (e) => e && typeof e.id === 'string' && typeof e.name === 'string'
+  );
+  let transferSuggestions = safeArray<TransferSuggestion>(
+    rawData.transferSuggestions,
+    'transferSuggestions'
+  ).filter((s) => s && typeof s.id === 'string' && typeof s.debitTxId === 'string' && typeof s.creditTxId === 'string');
+  const importBatches = safeArray<ImportBatch>(rawData.importBatches, 'importBatches').filter(
+    (b) => b && typeof b.id === 'string'
+  );
+
+  // Enforce strict demo-vs-live data separation on restore
+  const hasRealRecords =
+    transactions.some((t) => !t.isDemo) || accounts.some((a) => !a.isDemo) || importBatches.length > 0;
+  const resolvedMode: 'demo' | 'live' =
+    backup.mode === 'demo' && !hasRealRecords ? 'demo' : 'live';
+
+  if (resolvedMode === 'live') {
+    accounts = accounts.filter((a) => !a.isDemo);
+    transactions = transactions.filter((t) => !t.isDemo);
+    entities = entities.filter((e) => !e.isDemo);
+    rules = rules.filter((r) => !r.id.startsWith('rule_demo_'));
+    const validTxIds = new Set(transactions.map((t) => t.id));
+    transferSuggestions = transferSuggestions.filter(
+      (s) => validTxIds.has(s.debitTxId) && validTxIds.has(s.creditTxId)
+    );
+  }
+
+  await db.transaction(
+    'rw',
+    [
+      db.accounts,
+      db.transactions,
+      db.categories,
+      db.rules,
+      db.entities,
+      db.transferSuggestions,
+      db.importBatches,
+      db.appMeta,
+    ],
+    async () => {
+      await db.accounts.clear();
+      await db.transactions.clear();
+      await db.categories.clear();
+      await db.rules.clear();
+      await db.entities.clear();
+      await db.transferSuggestions.clear();
+      await db.importBatches.clear();
+
+      if (categories.length > 0) {
+        await db.categories.bulkPut(categories);
+      } else {
+        await db.categories.bulkPut(DEFAULT_CATEGORIES);
+      }
+      if (accounts.length > 0) await db.accounts.bulkPut(accounts);
+      if (transactions.length > 0) await db.transactions.bulkPut(transactions);
+      if (rules.length > 0) await db.rules.bulkPut(rules);
+      if (entities.length > 0) await db.entities.bulkPut(entities);
+      if (transferSuggestions.length > 0) {
+        await db.transferSuggestions.bulkPut(transferSuggestions);
+      }
+      if (importBatches.length > 0) {
+        await db.importBatches.bulkPut(importBatches);
+      }
+      await db.appMeta.put({ key: 'mode', value: resolvedMode });
+      await db.appMeta.put({ key: 'initialized', value: true });
+    }
+  );
+}

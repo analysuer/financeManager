@@ -1,0 +1,1464 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowLeftRight,
+  CheckCircle2,
+  Download,
+  FileSpreadsheet,
+  FileText,
+  FileUp,
+  Lock,
+  Plus,
+  ScanLine,
+  ShieldCheck,
+  ChevronDown,
+  ChevronUp,
+} from 'lucide-react';
+import { toast } from 'sonner';
+import { clearDemoDataOnly, db, hasDemoRecords, setAppMode } from '../db/database';
+import type {
+  BankAccount,
+  BankCode,
+  CategorizationRule,
+  Category,
+  Entity,
+  NavPage,
+  ParsedRowPreview,
+  Transaction,
+} from '../types/finance';
+import {
+  buildPreviewRowsFromTabular,
+  buildTabularDataAtHeaderRow,
+  generateSampleBankCsv,
+  inferColumnMapping,
+  parseCsvFile,
+  parseExcelFile,
+  parsePdfFile,
+  recomputePreviewDuplicates,
+  runLocalPdfOcr,
+  type ColumnMapping,
+  type PdfExtractionResult,
+  type RawTabularData,
+} from '../lib/parser/statementParser';
+import { computeDedupeHash, parseNarration } from '../lib/parser/narrationParser';
+import { evaluateRulesForTransaction } from '../lib/engine/categorizationEngine';
+import { doesTransactionMatchEntity } from '../lib/engine/entityEngine';
+import { detectInternalTransfers } from '../lib/engine/transferDetector';
+import { downloadBlob, formatINR, generateId } from '../lib/utils';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
+import { Button } from '../components/ui/button';
+import { Input, Label, SelectNative } from '../components/ui/input';
+
+interface ImportPageProps {
+  accounts: BankAccount[];
+  categories: Category[];
+  rules: CategorizationRule[];
+  entities: Entity[];
+  isDemoMode: boolean;
+  onNavigate: (page: NavPage) => void;
+}
+
+const BANK_PRESETS: Array<{ code: BankCode; label: string; color: string }> = [
+  { code: 'HDFC', label: 'HDFC Bank', color: '#004c8f' },
+  { code: 'SBI', label: 'State Bank of India (SBI)', color: '#2563eb' },
+  { code: 'ICICI', label: 'ICICI Bank', color: '#ea580c' },
+  { code: 'AXIS', label: 'Axis Bank', color: '#9f1239' },
+  { code: 'KOTAK', label: 'Kotak Mahindra Bank', color: '#dc2626' },
+  { code: 'PNB', label: 'Punjab National Bank (PNB)', color: '#b45309' },
+  { code: 'GENERIC', label: 'Generic / Other Bank (Custom Mapping)', color: '#059669' },
+];
+
+export function ImportPage({
+  accounts,
+  categories,
+  rules,
+  entities,
+  isDemoMode,
+  onNavigate,
+}: ImportPageProps) {
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const realAccounts = useMemo(
+    () => accounts.filter((a) => !a.isDemo),
+    [accounts]
+  );
+
+  const [step, setStep] = useState<'upload' | 'map' | 'preview' | 'done'>('upload');
+  const [file, setFile] = useState<File | null>(null);
+  const [fileType, setFileType] = useState<'csv' | 'xlsx' | 'xls' | 'pdf'>('csv');
+  const [bankPreset, setBankPreset] = useState<BankCode>('HDFC');
+  const [selectedAccountId, setSelectedAccountId] = useState<string>(
+    () => realAccounts[0]?.id || 'new'
+  );
+  const [newAccountName, setNewAccountName] = useState('');
+  const [newAccountMasked, setNewAccountMasked] = useState('');
+
+  const [tabularData, setTabularData] = useState<RawTabularData | null>(null);
+  const [mapping, setMapping] = useState<ColumnMapping>({
+    dateCol: 0,
+    narrationCol: 1,
+    refCol: -1,
+    debitCol: -1,
+    creditCol: -1,
+    amountCol: -1,
+    typeCol: -1,
+    balanceCol: -1,
+  });
+
+  const [pdfResult, setPdfResult] = useState<PdfExtractionResult | null>(null);
+  const [pdfPassword, setPdfPassword] = useState('');
+  const [showRawPdfText, setShowRawPdfText] = useState(false);
+  const [ocrProgress, setOcrProgress] = useState<{ active: boolean; status: string; pct: number }>({
+    active: false,
+    status: '',
+    pct: 0,
+  });
+
+  const [previewRows, setPreviewRows] = useState<ParsedRowPreview[]>([]);
+  const [previewFilter, setPreviewFilter] = useState<'all' | 'valid' | 'duplicates' | 'errors'>('all');
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [importSummary, setImportSummary] = useState<{
+    imported: number;
+    duplicatesSkipped: number;
+    autoCategorized: number;
+    reviewQueued: number;
+    transferMatchesFound: number;
+  } | null>(null);
+
+  const categoryMap = useMemo(() => new Map(categories.map((c) => [c.id, c])), [categories]);
+
+  // Keep selectedAccountId strictly synced to real accounts (never pointing at a hidden demo account!)
+  useEffect(() => {
+    if (selectedAccountId !== 'new' && !realAccounts.some((a) => a.id === selectedAccountId)) {
+      setSelectedAccountId(realAccounts[0]?.id || 'new');
+    }
+  }, [realAccounts, selectedAccountId]);
+
+  const getExistingHashesForAccount = async (accId: string): Promise<Set<string>> => {
+    if (!accId || accId === 'new') return new Set();
+    const existing = await db.transactions
+      .where('accountId')
+      .equals(accId)
+      .filter((t) => !t.isDemo)
+      .toArray();
+    return new Set(existing.map((t) => t.dedupeHash));
+  };
+
+  const liveRules = useMemo(
+    () => rules.filter((r) => !r.id.startsWith('rule_demo_')),
+    [rules]
+  );
+
+  const enrichPreviewWithRules = (rows: ParsedRowPreview[]): ParsedRowPreview[] => {
+    return rows.map((row) => {
+      const parsed = parseNarration(row.originalNarration);
+      const evalRes = evaluateRulesForTransaction(
+        {
+          beneficiary: row.beneficiary,
+          upiId: row.upiId,
+          normalizedNarration: parsed.normalizedNarration,
+          originalNarration: row.originalNarration,
+          referenceNo: row.referenceNo,
+          debit: row.debit,
+          credit: row.credit,
+        },
+        liveRules
+      );
+
+      if (evalRes.confidence === 'high' && evalRes.categoryId) {
+        return {
+          ...row,
+          categoryId: evalRes.categoryId,
+          categoryConfidence: 'high',
+          confidenceScore: evalRes.confidenceScore,
+          matchReason: evalRes.matchReason,
+          suggestedRuleId: evalRes.matchedRule?.id,
+        };
+      }
+      if (evalRes.confidence === 'review' && evalRes.categoryId) {
+        return {
+          ...row,
+          suggestedCategoryId: evalRes.categoryId,
+          categoryConfidence: 'review',
+          confidenceScore: evalRes.confidenceScore,
+          matchReason: evalRes.matchReason,
+          suggestedRuleId: evalRes.matchedRule?.id,
+        };
+      }
+      return row;
+    });
+  };
+
+  const handleFileSelected = async (selectedFile: File) => {
+    const ext = selectedFile.name.split('.').pop()?.toLowerCase();
+    if (!ext || !['csv', 'xlsx', 'xls', 'pdf'].includes(ext)) {
+      toast.error('Unsupported file format. Please upload PDF, Excel (.xlsx/.xls), or CSV.');
+      return;
+    }
+
+    setFile(selectedFile);
+    setFileType(ext as 'csv' | 'xlsx' | 'xls' | 'pdf');
+    setPdfResult(null);
+    setPdfPassword('');
+    setShowRawPdfText(false);
+    setTabularData(null);
+    setPreviewRows([]);
+    setPreviewFilter('all');
+
+    // Auto-detect bank preset from filename
+    const upperName = selectedFile.name.toUpperCase();
+    let guessedBank = bankPreset;
+    if (upperName.includes('HDFC')) guessedBank = 'HDFC';
+    else if (upperName.includes('SBI')) guessedBank = 'SBI';
+    else if (upperName.includes('ICICI')) guessedBank = 'ICICI';
+    else if (upperName.includes('AXIS')) guessedBank = 'AXIS';
+    else if (upperName.includes('KOTAK')) guessedBank = 'KOTAK';
+    else if (upperName.includes('PNB')) guessedBank = 'PNB';
+    setBankPreset(guessedBank);
+
+    setIsProcessing(true);
+    try {
+      const existingHashes = await getExistingHashesForAccount(selectedAccountId);
+
+      if (ext === 'csv') {
+        const data = await parseCsvFile(selectedFile);
+        if (data.rawMatrix.length === 0) {
+          toast.error('The uploaded CSV file is empty.');
+          return;
+        }
+        setTabularData(data);
+        setMapping(inferColumnMapping(data.headers, guessedBank));
+        setStep('map');
+      } else if (ext === 'xlsx' || ext === 'xls') {
+        const data = await parseExcelFile(selectedFile);
+        if (data.rawMatrix.length === 0) {
+          toast.error('The uploaded Excel file contains no rows.');
+          return;
+        }
+        setTabularData(data);
+        setMapping(inferColumnMapping(data.headers, guessedBank));
+        setStep('map');
+      } else if (ext === 'pdf') {
+        const res = await parsePdfFile(selectedFile, selectedAccountId, existingHashes);
+        setPdfResult(res);
+        if (res.parsedRows.length > 0) {
+          setPreviewRows(enrichPreviewWithRules(res.parsedRows));
+          setStep('preview');
+        } else {
+          setStep('map');
+        }
+      }
+    } catch (err) {
+      toast.error(
+        err instanceof Error
+          ? `Could not parse statement: ${err.message}`
+          : 'Failed to read file. Ensure it is not corrupted or unsupported.'
+      );
+    } finally {
+      setIsProcessing(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const handleUnlockPdfWithPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!file || !pdfPassword.trim()) return;
+    setIsProcessing(true);
+    try {
+      const existingHashes = await getExistingHashesForAccount(selectedAccountId);
+      const res = await parsePdfFile(file, selectedAccountId, existingHashes, pdfPassword.trim());
+      setPdfResult(res);
+      if (res.parsedRows.length > 0) {
+        setPreviewRows(enrichPreviewWithRules(res.parsedRows));
+        setStep('preview');
+        toast.success(`Unlocked PDF locally and extracted ${res.parsedRows.length} transactions.`);
+      } else if (res.isPasswordProtected) {
+        toast.error(res.warning || 'Incorrect PDF password.');
+      } else {
+        toast.warning(res.warning || 'PDF unlocked, but no structured rows were found.');
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to unlock PDF.');
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  const handleSheetChange = async (newSheet: string) => {
+    if (!file) return;
+    setIsProcessing(true);
+    try {
+      const data = await parseExcelFile(file, newSheet);
+      setTabularData(data);
+      setMapping(inferColumnMapping(data.headers, bankPreset));
+    } catch {
+      toast.error('Failed to read selected Excel sheet.');
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  const handleHeaderRowChange = (newHeaderIdx: number) => {
+    if (!tabularData) return;
+    const rebuilt = buildTabularDataAtHeaderRow(
+      tabularData.rawMatrix,
+      newHeaderIdx,
+      tabularData.sheetNames,
+      tabularData.selectedSheet
+    );
+    setTabularData(rebuilt);
+    setMapping(inferColumnMapping(rebuilt.headers, bankPreset));
+  };
+
+  const handleTargetAccountChangeInFlow = async (newAccId: string) => {
+    setSelectedAccountId(newAccId);
+    if (previewRows.length > 0) {
+      const existingHashes = await getExistingHashesForAccount(newAccId);
+      setPreviewRows((prev) => recomputePreviewDuplicates(prev, newAccId, existingHashes));
+    }
+  };
+
+  const handleGeneratePreviewFromMapping = async () => {
+    if (!tabularData) return;
+    if (mapping.dateCol < 0 || mapping.narrationCol < 0) {
+      toast.error('Please map at least the Date and Narration/Description columns.');
+      return;
+    }
+    if (mapping.debitCol < 0 && mapping.creditCol < 0 && mapping.amountCol < 0) {
+      toast.error('Please map either Debit/Credit columns or a single Amount column.');
+      return;
+    }
+
+    const existingHashes = await getExistingHashesForAccount(selectedAccountId);
+    const built = buildPreviewRowsFromTabular({
+      rows: tabularData.rows,
+      mapping,
+      accountId: selectedAccountId,
+      existingHashes,
+    });
+
+    if (built.length === 0) {
+      toast.warning(
+        'No transaction rows could be extracted with the current column mapping. Try adjusting the Header Row or column selections.'
+      );
+      return;
+    }
+
+    setPreviewRows(enrichPreviewWithRules(built));
+    setPreviewFilter('all');
+    setStep('preview');
+  };
+
+  const handleRunLocalOcr = async () => {
+    if (!file) return;
+    setOcrProgress({ active: true, status: 'Starting local OCR...', pct: 5 });
+    try {
+      const existingHashes = await getExistingHashesForAccount(selectedAccountId);
+      const res = await runLocalPdfOcr(
+        file,
+        selectedAccountId,
+        existingHashes,
+        (status, pct) => {
+          setOcrProgress({ active: true, status, pct });
+        },
+        pdfPassword.trim() || undefined
+      );
+      setPdfResult(res);
+      if (res.parsedRows.length > 0) {
+        setPreviewRows(enrichPreviewWithRules(res.parsedRows));
+        setStep('preview');
+        toast.success(
+          `Local OCR extracted ${res.parsedRows.length} rows. Please verify before importing.`
+        );
+      } else {
+        toast.warning(res.warning || 'OCR could not find structured transaction rows.');
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? `Local OCR error: ${err.message}` : 'Local OCR failed.');
+    } finally {
+      setOcrProgress({ active: false, status: '', pct: 0 });
+    }
+  };
+
+  const updatePreviewRow = async (tempId: string, patch: Partial<ParsedRowPreview>) => {
+    const existingHashes = await getExistingHashesForAccount(selectedAccountId);
+    setPreviewRows((prev) => {
+      const updated = prev.map((row) => (row.tempId === tempId ? { ...row, ...patch } : row));
+      // If editing selection or category only, skip full duplicate recomputation
+      if (
+        patch.date === undefined &&
+        patch.debit === undefined &&
+        patch.credit === undefined &&
+        patch.originalNarration === undefined
+      ) {
+        return updated;
+      }
+      return recomputePreviewDuplicates(updated, selectedAccountId, existingHashes);
+    });
+  };
+
+  const handleSwapRowDebitCredit = async (tempId: string) => {
+    const row = previewRows.find((r) => r.tempId === tempId);
+    if (!row) return;
+    await updatePreviewRow(tempId, { debit: row.credit, credit: row.debit });
+  };
+
+  const handleSwapAllDebitCredit = async () => {
+    const existingHashes = await getExistingHashesForAccount(selectedAccountId);
+    const swapped = previewRows.map((r) => ({ ...r, debit: r.credit, credit: r.debit }));
+    setPreviewRows(recomputePreviewDuplicates(swapped, selectedAccountId, existingHashes));
+    toast.info('Swapped Debit and Credit values across all preview rows.');
+  };
+
+  const previewStats = useMemo(() => {
+    let selected = 0;
+    let duplicates = 0;
+    let invalid = 0;
+    let validCount = 0;
+    let totalDebit = 0;
+    let totalCredit = 0;
+
+    for (const r of previewRows) {
+      if (r.isDuplicate) duplicates++;
+      if (r.validationErrors.length > 0) invalid++;
+      if (!r.isDuplicate && r.validationErrors.length === 0) validCount++;
+      if (r.selected && r.validationErrors.length === 0) {
+        selected++;
+        totalDebit += r.debit;
+        totalCredit += r.credit;
+      }
+    }
+    return { selected, duplicates, invalid, validCount, totalDebit, totalCredit };
+  }, [previewRows]);
+
+  const displayedPreviewRows = useMemo(() => {
+    switch (previewFilter) {
+      case 'valid':
+        return previewRows.filter((r) => !r.isDuplicate && r.validationErrors.length === 0);
+      case 'duplicates':
+        return previewRows.filter((r) => r.isDuplicate);
+      case 'errors':
+        return previewRows.filter((r) => r.validationErrors.length > 0);
+      default:
+        return previewRows;
+    }
+  }, [previewRows, previewFilter]);
+
+  const handleConfirmImport = async () => {
+    const validSelected = previewRows.filter((r) => r.selected && r.validationErrors.length === 0);
+    if (validSelected.length === 0) {
+      toast.error('No valid rows selected for import.');
+      return;
+    }
+
+    setIsProcessing(true);
+    try {
+      // Strictly never mix demo data with actual imported transactions!
+      if (isDemoMode || (await hasDemoRecords())) {
+        await clearDemoDataOnly();
+      }
+
+      let workingAccountId = selectedAccountId;
+      let targetAccount: BankAccount | undefined = realAccounts.find(
+        (a) => a.id === workingAccountId
+      );
+
+      const presetObj = BANK_PRESETS.find((b) => b.code === bankPreset) || BANK_PRESETS[0];
+
+      if (workingAccountId === 'new' || !targetAccount) {
+        const createdAcc: BankAccount = {
+          id: generateId('acc'),
+          bankCode: bankPreset,
+          bankName:
+            presetObj.code === 'GENERIC'
+              ? 'Custom Bank'
+              : presetObj.label.replace(/\s*\(.*\)/, ''),
+          customName:
+            newAccountName.trim() ||
+            `${presetObj.code === 'GENERIC' ? 'Primary' : presetObj.code} Account`,
+          accountNumberMasked:
+            newAccountMasked.trim().toUpperCase() ||
+            `XXXX${Math.floor(1000 + Math.random() * 9000)}`,
+          accountType: 'savings',
+          openingBalance: pdfResult?.openingBalance ?? 0,
+          color: presetObj.color,
+          isDemo: false,
+          createdAt: new Date().toISOString(),
+        };
+        await db.accounts.put(createdAcc);
+        targetAccount = createdAcc;
+        workingAccountId = createdAcc.id;
+      }
+
+      // Final dedupe verification against IndexedDB for the resolved targetAccountId
+      const existingHashes = await getExistingHashesForAccount(workingAccountId);
+      const occurrenceCounts = new Map<string, number>();
+      const batchId = generateId('batch');
+      const nowIso = new Date().toISOString();
+      const nonDemoEntities = entities.filter((e) => !e.isDemo);
+
+      const txsToInsert: Transaction[] = [];
+      let duplicatesSkipped = previewRows.filter((r) => r.isDuplicate && !r.selected).length;
+      let autoCategorized = 0;
+      let reviewQueued = 0;
+      const ruleHitIncrements = new Map<string, number>();
+
+      for (const row of validSelected) {
+        const parsed = parseNarration(row.originalNarration);
+        const baseSig = `${row.date}|${row.debit.toFixed(2)}|${row.credit.toFixed(2)}|${
+          row.referenceNo || row.originalNarration.toLowerCase()
+        }|${row.balance !== undefined ? row.balance.toFixed(2) : ''}`;
+        const occ = (occurrenceCounts.get(baseSig) || 0) + 1;
+        occurrenceCounts.set(baseSig, occ);
+
+        const dedupeHash = computeDedupeHash({
+          accountId: workingAccountId,
+          date: row.date,
+          debit: row.debit,
+          credit: row.credit,
+          originalNarration: row.originalNarration,
+          referenceNo: row.referenceNo,
+          balance: row.balance,
+          occurrenceIndex: occ,
+        });
+
+        if (existingHashes.has(dedupeHash)) {
+          duplicatesSkipped++;
+          continue;
+        }
+        existingHashes.add(dedupeHash);
+
+        const resolvedConfidence: Transaction['categoryConfidence'] = row.categoryId
+          ? row.categoryConfidence === 'manual'
+            ? 'manual'
+            : 'high'
+          : row.suggestedCategoryId
+            ? 'review'
+            : 'uncategorized';
+
+        const tx: Transaction = {
+          id: generateId('tx'),
+          accountId: workingAccountId,
+          bankName: targetAccount.bankName,
+          date: row.date,
+          originalNarration: row.originalNarration,
+          description: row.description,
+          normalizedNarration: parsed.normalizedNarration,
+          beneficiary: row.beneficiary,
+          upiId: row.upiId,
+          referenceNo: row.referenceNo,
+          debit: row.debit,
+          credit: row.credit,
+          balance: row.balance,
+          transactionType: row.transactionType,
+          categoryId: row.categoryId,
+          suggestedCategoryId: row.suggestedCategoryId,
+          suggestedRuleId: row.suggestedRuleId,
+          categoryConfidence: resolvedConfidence,
+          confidenceScore:
+            resolvedConfidence === 'manual'
+              ? 100
+              : row.confidenceScore,
+          matchReason:
+            resolvedConfidence === 'manual'
+              ? 'Assigned during import preview'
+              : row.matchReason,
+          isInternalTransfer: false,
+          dedupeHash,
+          importBatchId: batchId,
+          isDemo: false,
+          createdAt: nowIso,
+        };
+
+        const matchedEntity = nonDemoEntities.find((ent) => doesTransactionMatchEntity(tx, ent));
+        if (matchedEntity) {
+          tx.entityId = matchedEntity.id;
+          if (!tx.categoryId && matchedEntity.defaultCategoryId) {
+            tx.categoryId = matchedEntity.defaultCategoryId;
+            tx.categoryConfidence = 'high';
+            tx.confidenceScore = 95;
+            tx.matchReason = `Matched tracked entity "${matchedEntity.name}"`;
+          }
+        }
+
+        if (row.suggestedRuleId && (tx.categoryConfidence === 'high' || tx.categoryConfidence === 'review')) {
+          ruleHitIncrements.set(
+            row.suggestedRuleId,
+            (ruleHitIncrements.get(row.suggestedRuleId) || 0) + 1
+          );
+        }
+
+        if (tx.categoryConfidence === 'high') autoCategorized++;
+        if (tx.categoryConfidence === 'review') reviewQueued++;
+
+        txsToInsert.push(tx);
+      }
+
+      await db.transaction('rw', [db.transactions, db.importBatches, db.rules], async () => {
+        if (txsToInsert.length > 0) {
+          await db.transactions.bulkPut(txsToInsert);
+        }
+        for (const [ruleId, inc] of ruleHitIncrements.entries()) {
+          const existingRule = await db.rules.get(ruleId);
+          if (existingRule) {
+            await db.rules.update(ruleId, { hitCount: (existingRule.hitCount || 0) + inc });
+          }
+        }
+        await db.importBatches.put({
+          id: batchId,
+          fileName: file?.name || 'statement',
+          fileType,
+          accountId: workingAccountId,
+          bankPreset,
+          totalRows: previewRows.length,
+          importedRows: txsToInsert.length,
+          duplicateRows: duplicatesSkipped,
+          importedAt: nowIso,
+        });
+      });
+
+      await setAppMode('live');
+
+      const transferRes = await detectInternalTransfers();
+
+      setImportSummary({
+        imported: txsToInsert.length,
+        duplicatesSkipped,
+        autoCategorized,
+        reviewQueued,
+        transferMatchesFound: transferRes.newSuggestions,
+      });
+      setStep('done');
+      toast.success(`Imported ${txsToInsert.length} transactions into ${targetAccount.customName}.`);
+    } catch (err) {
+      toast.error(err instanceof Error ? `Import failed: ${err.message}` : 'Failed to import rows.');
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  const handleDownloadSample = (bank: BankCode) => {
+    const csv = generateSampleBankCsv(bank);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    downloadBlob(blob, `${bank.toLowerCase()}-sample-statement.csv`);
+    toast.success(`Downloaded ${bank} sample statement CSV.`);
+  };
+
+  const resetWizard = () => {
+    setStep('upload');
+    setFile(null);
+    setTabularData(null);
+    setPdfResult(null);
+    setPdfPassword('');
+    setShowRawPdfText(false);
+    setPreviewRows([]);
+    setPreviewFilter('all');
+    setImportSummary(null);
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Stepper Indicator */}
+      <div className="flex flex-wrap items-center gap-3 border-b border-border pb-4 text-xs">
+        {[
+          { id: 'upload', num: '1', label: 'Upload & Account' },
+          { id: 'map', num: '2', label: 'Map / Extract' },
+          { id: 'preview', num: '3', label: 'Validate & Edit' },
+          { id: 'done', num: '4', label: 'Imported' },
+        ].map((s, idx) => {
+          const active = step === s.id;
+          return (
+            <React.Fragment key={s.id}>
+              {idx > 0 && <span className="text-muted-foreground/40">/</span>}
+              <span
+                className={
+                  active ? 'font-semibold text-primary' : 'font-medium text-muted-foreground'
+                }
+              >
+                {s.num}. {s.label}
+              </span>
+            </React.Fragment>
+          );
+        })}
+      </div>
+
+      {/* Demo Data Separation Notice */}
+      {isDemoMode && step !== 'done' && (
+        <div className="flex items-start gap-3 rounded-lg border border-amber-300/70 bg-amber-50/70 p-4 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+          <div>
+            <div className="font-medium">Demo data will be cleared automatically on import</div>
+            <div className="mt-0.5 text-xs opacity-90">
+              BankLens strictly separates demo data from real uploaded statements. Confirming an import removes all sample demo records first so zero mock transactions are ever mixed with your financial data.
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* STEP 1: Upload + Bank & Account Selection */}
+      {step === 'upload' && (
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+          <Card className="lg:col-span-5">
+            <CardHeader>
+              <CardTitle>1. Bank &amp; Target Account</CardTitle>
+              <CardDescription>Choose the bank statement format and destination account</CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <div className="space-y-1.5">
+                <Label htmlFor="import-bank-preset">Bank Format Preset</Label>
+                <SelectNative
+                  id="import-bank-preset"
+                  value={bankPreset}
+                  onChange={(e) => setBankPreset(e.target.value as BankCode)}
+                >
+                  {BANK_PRESETS.map((b) => (
+                    <option key={b.code} value={b.code}>
+                      {b.label}
+                    </option>
+                  ))}
+                </SelectNative>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="import-target-account">Destination Account</Label>
+                <SelectNative
+                  id="import-target-account"
+                  value={selectedAccountId}
+                  onChange={(e) => setSelectedAccountId(e.target.value)}
+                >
+                  <option value="new">+ Create New Account on Import</option>
+                  {realAccounts.map((acc) => (
+                    <option key={acc.id} value={acc.id}>
+                      {acc.customName} ({acc.bankName} · {acc.accountNumberMasked})
+                    </option>
+                  ))}
+                </SelectNative>
+              </div>
+
+              {selectedAccountId === 'new' && (
+                <div className="grid grid-cols-1 gap-3 border-t border-border pt-3 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="new-acc-name">New Account Name</Label>
+                    <Input
+                      id="new-acc-name"
+                      value={newAccountName}
+                      onChange={(e) => setNewAccountName(e.target.value)}
+                      placeholder="e.g. HDFC Salary"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="new-acc-mask">Last 4 Digits</Label>
+                    <Input
+                      id="new-acc-mask"
+                      value={newAccountMasked}
+                      onChange={(e) => setNewAccountMasked(e.target.value)}
+                      placeholder="e.g. XXXX4821"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="border-t border-border pt-3 text-xs text-muted-foreground">
+                <div className="flex items-center gap-1.5 font-medium text-foreground">
+                  <ShieldCheck className="h-3.5 w-3.5 text-primary" />
+                  100% Local Browser Processing
+                </div>
+                <p className="mt-1 leading-relaxed">
+                  PDFs (including password-protected &amp; scanned PDFs via local OCR), Excel (.xlsx/.xls), and CSV files are parsed strictly in-browser. Nothing is ever uploaded.
+                </p>
+              </div>
+            </CardContent>
+          </Card>
+
+          <Card className="lg:col-span-7">
+            <CardHeader>
+              <CardTitle>2. Upload Statement File</CardTitle>
+              <CardDescription>Supports PDF, Excel (.xlsx, .xls), and CSV statements</CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-5">
+              <div
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const f = e.dataTransfer.files?.[0];
+                  if (f) handleFileSelected(f);
+                }}
+                onClick={() => fileInputRef.current?.click()}
+                className="flex cursor-pointer flex-col items-center justify-center rounded-lg border-2 border-dashed border-border bg-secondary/30 px-6 py-12 text-center transition-colors hover:border-primary/60 hover:bg-secondary/50"
+              >
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".csv,.xlsx,.xls,.pdf"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) handleFileSelected(f);
+                  }}
+                />
+                <FileUp className="h-9 w-9 text-primary" />
+                <div className="mt-3 font-display text-base font-semibold text-foreground">
+                  {isProcessing ? 'Reading statement locally...' : 'Drop your bank statement here'}
+                </div>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  or click to browse · Accepts .pdf, .xlsx, .xls, and .csv files
+                </p>
+                <div className="mt-4 flex items-center gap-4 text-xs text-muted-foreground">
+                  <span className="inline-flex items-center gap-1">
+                    <FileSpreadsheet className="h-3.5 w-3.5" /> CSV / Excel (.xlsx, .xls)
+                  </span>
+                  <span>·</span>
+                  <span className="inline-flex items-center gap-1">
+                    <FileText className="h-3.5 w-3.5" /> Digital, Locked &amp; Scanned PDF
+                  </span>
+                </div>
+              </div>
+
+              {/* Optional Sample Templates for verifying import workflow */}
+              <div className="flex flex-col gap-2 border-t border-border pt-4 sm:flex-row sm:items-center sm:justify-between">
+                <div className="text-xs text-muted-foreground">
+                  Optional test templates to verify CSV parsing before uploading your own statement:
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => handleDownloadSample('HDFC')}
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    HDFC CSV
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => handleDownloadSample('SBI')}
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    SBI CSV
+                  </Button>
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+        </div>
+      )}
+
+      {/* STEP 2A: CSV / Excel Column Mapping & Header Row Selector */}
+      {step === 'map' && tabularData && (
+        <Card>
+          <CardHeader className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <CardTitle>Column Mapping · {file?.name}</CardTitle>
+              <CardDescription>
+                Header row {tabularData.headerRowIndex + 1} · {tabularData.rows.length} candidate
+                data rows detected. Verify column mappings below before extraction.
+              </CardDescription>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {tabularData.sheetNames && tabularData.sheetNames.length > 1 && (
+                <SelectNative
+                  value={tabularData.selectedSheet}
+                  onChange={(e) => handleSheetChange(e.target.value)}
+                  className="h-8 w-40 text-xs"
+                  aria-label="Select Excel worksheet"
+                >
+                  {tabularData.sheetNames.map((sn) => (
+                    <option key={sn} value={sn}>
+                      Sheet: {sn}
+                    </option>
+                  ))}
+                </SelectNative>
+              )}
+
+              <SelectNative
+                value={tabularData.headerRowIndex}
+                onChange={(e) => handleHeaderRowChange(Number(e.target.value))}
+                className="h-8 w-44 text-xs"
+                aria-label="Select header row"
+              >
+                {tabularData.rawMatrix.slice(0, 35).map((r, idx) => (
+                  <option key={idx} value={idx}>
+                    Header: Row {idx + 1} ({(r.filter(Boolean)[0] || 'Blank').slice(0, 18)})
+                  </option>
+                ))}
+              </SelectNative>
+
+              <Button variant="outline" size="sm" onClick={resetWizard}>
+                Change File
+              </Button>
+            </div>
+          </CardHeader>
+          <CardContent className="space-y-6">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              {[
+                { key: 'dateCol', label: 'Transaction Date *' },
+                { key: 'narrationCol', label: 'Narration / Description *' },
+                { key: 'debitCol', label: 'Debit / Withdrawal Amt' },
+                { key: 'creditCol', label: 'Credit / Deposit Amt' },
+                { key: 'amountCol', label: 'Single Amount Col (If Combined)' },
+                { key: 'typeCol', label: 'Dr/Cr Indicator Col (If Combined)' },
+                { key: 'refCol', label: 'Ref / Cheque No. (Optional)' },
+                { key: 'balanceCol', label: 'Closing Balance (Optional)' },
+              ].map((field) => (
+                <div key={field.key} className="space-y-1.5">
+                  <Label>{field.label}</Label>
+                  <SelectNative
+                    value={mapping[field.key as keyof ColumnMapping]}
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      setMapping((prev) => {
+                        const next = { ...prev, [field.key]: val };
+                        // Prevent ambiguity: selecting Debit/Credit clears single Amount col, and vice versa
+                        if ((field.key === 'debitCol' || field.key === 'creditCol') && val >= 0) {
+                          next.amountCol = -1;
+                        }
+                        if (field.key === 'amountCol' && val >= 0) {
+                          next.debitCol = -1;
+                          next.creditCol = -1;
+                        }
+                        return next;
+                      });
+                    }}
+                  >
+                    <option value={-1}>— Not Mapped —</option>
+                    {tabularData.headers.map((h, idx) => (
+                      <option key={idx} value={idx}>
+                        Col {idx + 1}: {h || `(Empty ${idx + 1})`}
+                      </option>
+                    ))}
+                  </SelectNative>
+                </div>
+              ))}
+            </div>
+
+            {/* Raw Sample Rows */}
+            <div className="space-y-2">
+              <div className="text-xs font-medium text-muted-foreground">
+                First 5 data rows below header row {tabularData.headerRowIndex + 1}
+              </div>
+              <div className="overflow-x-auto rounded-md border border-border">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-border bg-secondary/50 text-muted-foreground">
+                    <tr>
+                      {tabularData.headers.map((h, i) => (
+                        <th key={i} className="whitespace-nowrap px-3 py-2 font-medium">
+                          {h || `Col ${i + 1}`}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {tabularData.rows.slice(0, 5).map((r, rIdx) => (
+                      <tr key={rIdx}>
+                        {tabularData.headers.map((_, cIdx) => (
+                          <td
+                            key={cIdx}
+                            className="max-w-xs truncate px-3 py-2 font-mono text-[11px] text-foreground"
+                          >
+                            {r[cIdx] ?? ''}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <Button variant="outline" onClick={resetWizard}>
+                Back
+              </Button>
+              <Button onClick={handleGeneratePreviewFromMapping}>
+                Extract &amp; Preview Transactions
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* STEP 2B: Password-Protected, Scanned, or Unrecognized PDF Diagnostics & Local OCR */}
+      {step === 'map' && pdfResult && (
+        <Card>
+          <CardHeader>
+            <CardTitle>PDF Extraction Review · {file?.name}</CardTitle>
+            <CardDescription>
+              {pdfResult.isPasswordProtected
+                ? 'Encrypted bank statement PDF — unlock locally in browser'
+                : `${pdfResult.pageCount} page${pdfResult.pageCount === 1 ? '' : 's'} analyzed · ${pdfResult.extractedTextChars} selectable text characters extracted`}
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-5">
+            <div className="flex items-start gap-3 rounded-md border border-amber-300 bg-amber-50/70 p-4 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100">
+              {pdfResult.isPasswordProtected ? (
+                <Lock className="mt-0.5 h-5 w-5 shrink-0 text-amber-600 dark:text-amber-400" />
+              ) : (
+                <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600 dark:text-amber-400" />
+              )}
+              <div className="space-y-1">
+                <div className="font-semibold">
+                  {pdfResult.isPasswordProtected
+                    ? 'Password-Protected PDF Statement'
+                    : pdfResult.isScannedLikely
+                      ? 'Scanned or Image-Only PDF Detected'
+                      : 'No Structured Transaction Table Detected'}
+                </div>
+                <p className="text-xs leading-relaxed opacity-90">{pdfResult.warning}</p>
+              </div>
+            </div>
+
+            {/* Local Password Unlock Form */}
+            {pdfResult.isPasswordProtected && (
+              <form
+                onSubmit={handleUnlockPdfWithPassword}
+                className="flex flex-col gap-3 rounded-md border border-border p-4 sm:flex-row sm:items-end"
+              >
+                <div className="flex-1 space-y-1.5">
+                  <Label htmlFor="pdf-password-input">
+                    PDF Statement Password (processed locally, never stored or sent)
+                  </Label>
+                  <Input
+                    id="pdf-password-input"
+                    type="password"
+                    value={pdfPassword}
+                    onChange={(e) => setPdfPassword(e.target.value)}
+                    placeholder="Enter bank PDF password..."
+                    autoFocus
+                  />
+                </div>
+                <Button type="submit" disabled={isProcessing || !pdfPassword.trim()}>
+                  <Lock className="h-4 w-4" />
+                  {isProcessing ? 'Unlocking...' : 'Unlock & Extract'}
+                </Button>
+              </form>
+            )}
+
+            {/* OCR Progress */}
+            {ocrProgress.active && (
+              <div className="space-y-2 rounded-md border border-border p-4">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium text-foreground">{ocrProgress.status}</span>
+                  <span className="font-mono tabular-nums text-muted-foreground">
+                    {ocrProgress.pct}%
+                  </span>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-secondary">
+                  <div
+                    className="h-full bg-primary transition-all duration-200"
+                    style={{ width: `${ocrProgress.pct}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* Raw Extracted Text Inspector (for transparency on unsupported PDFs) */}
+            {pdfResult.rawLines.length > 0 && (
+              <div className="rounded-md border border-border">
+                <button
+                  type="button"
+                  onClick={() => setShowRawPdfText((v) => !v)}
+                  className="flex w-full items-center justify-between px-3.5 py-2.5 text-xs font-medium text-foreground hover:bg-secondary/40 cursor-pointer"
+                >
+                  <span>Inspect Raw Extracted PDF Lines ({pdfResult.rawLines.length} lines)</span>
+                  {showRawPdfText ? (
+                    <ChevronUp className="h-4 w-4 text-muted-foreground" />
+                  ) : (
+                    <ChevronDown className="h-4 w-4 text-muted-foreground" />
+                  )}
+                </button>
+                {showRawPdfText && (
+                  <pre className="max-h-56 overflow-auto border-t border-border bg-secondary/20 p-3 font-mono text-[11px] leading-relaxed text-muted-foreground">
+                    {pdfResult.rawLines.slice(0, 120).join('\n')}
+                  </pre>
+                )}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <Button variant="outline" onClick={resetWizard} disabled={ocrProgress.active}>
+                Upload Another File (CSV / Excel Recommended)
+              </Button>
+              {!pdfResult.isPasswordProtected && (
+                <Button onClick={handleRunLocalOcr} disabled={ocrProgress.active}>
+                  <ScanLine className="h-4 w-4" />
+                  {ocrProgress.active ? 'Running Local OCR...' : 'Run Local Browser OCR (Offline)'}
+                </Button>
+              )}
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* STEP 3: Preview, Inline Edit, Validate & Deduplicate */}
+      {step === 'preview' && (
+        <Card>
+          <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <CardTitle>Preview &amp; Validate Extracted Transactions</CardTitle>
+              <CardDescription>
+                {file?.name} · {previewRows.length} extracted · {previewStats.selected} selected to
+                import · {previewStats.duplicates} duplicates · {previewStats.invalid} validation
+                issues
+              </CardDescription>
+            </div>
+            <div className="flex flex-wrap shrink-0 items-center gap-2">
+              {realAccounts.length > 0 && (
+                <SelectNative
+                  value={selectedAccountId}
+                  onChange={(e) => handleTargetAccountChangeInFlow(e.target.value)}
+                  className="h-8 w-44 text-xs"
+                  aria-label="Target bank account"
+                >
+                  <option value="new">+ New Account</option>
+                  {realAccounts.map((acc) => (
+                    <option key={acc.id} value={acc.id}>
+                      {acc.customName}
+                    </option>
+                  ))}
+                </SelectNative>
+              )}
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={handleSwapAllDebitCredit}
+                title="Swap Debit and Credit columns on all rows if bank signs were inverted"
+              >
+                <ArrowLeftRight className="h-3.5 w-3.5" />
+                Swap Dr/Cr
+              </Button>
+              <Button variant="outline" size="sm" onClick={resetWizard}>
+                Cancel
+              </Button>
+              <Button
+                size="sm"
+                onClick={handleConfirmImport}
+                disabled={isProcessing || previewStats.selected === 0}
+              >
+                <Plus className="h-4 w-4" />
+                {isProcessing
+                  ? 'Importing...'
+                  : `Import ${previewStats.selected} Transaction${previewStats.selected === 1 ? '' : 's'}`}
+              </Button>
+            </div>
+          </CardHeader>
+
+          <CardContent className="space-y-4">
+            {pdfResult?.warning && (
+              <div className="rounded-md border border-amber-300/70 bg-amber-50/60 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
+                {pdfResult.warning}
+              </div>
+            )}
+
+            {/* Totals & Filter Strip */}
+            <div className="flex flex-wrap items-center justify-between gap-4 border-y border-border py-2.5 text-xs">
+              <div className="flex flex-wrap items-center gap-1">
+                {[
+                  { id: 'all', label: `All (${previewRows.length})` },
+                  { id: 'valid', label: `Valid (${previewStats.validCount})` },
+                  { id: 'duplicates', label: `Duplicates (${previewStats.duplicates})` },
+                  { id: 'errors', label: `Errors (${previewStats.invalid})` },
+                ].map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() =>
+                      setPreviewFilter(f.id as 'all' | 'valid' | 'duplicates' | 'errors')
+                    }
+                    className={`rounded px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors ${
+                      previewFilter === f.id
+                        ? 'bg-primary text-primary-foreground'
+                        : 'text-muted-foreground hover:bg-secondary hover:text-foreground'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-5">
+                <div>
+                  <span className="text-muted-foreground">Selected Debits: </span>
+                  <span className="font-mono font-semibold tabular-nums text-foreground">
+                    {formatINR(previewStats.totalDebit)}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-muted-foreground">Selected Credits: </span>
+                  <span className="font-mono font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+                    {formatINR(previewStats.totalCredit)}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="font-medium text-primary hover:underline cursor-pointer"
+                  onClick={() =>
+                    setPreviewRows((prev) =>
+                      prev.map((r) => ({
+                        ...r,
+                        selected: !r.isDuplicate && r.validationErrors.length === 0,
+                      }))
+                    )
+                  }
+                >
+                  Reset Selection
+                </button>
+              </div>
+            </div>
+
+            {/* Editable Preview Grid */}
+            <div className="max-h-[520px] overflow-auto rounded-md border border-border">
+              <table className="w-full text-left text-xs">
+                <thead className="sticky top-0 z-10 border-b border-border bg-secondary text-muted-foreground">
+                  <tr>
+                    <th className="w-9 px-3 py-2.5">
+                      <input
+                        type="checkbox"
+                        aria-label="Toggle visible rows"
+                        checked={
+                          displayedPreviewRows.length > 0 &&
+                          displayedPreviewRows.every(
+                            (r) => r.selected || r.validationErrors.length > 0
+                          )
+                        }
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          const visibleSet = new Set(displayedPreviewRows.map((r) => r.tempId));
+                          setPreviewRows((prev) =>
+                            prev.map((r) =>
+                              visibleSet.has(r.tempId)
+                                ? { ...r, selected: checked && r.validationErrors.length === 0 }
+                                : r
+                            )
+                          );
+                        }}
+                        className="accent-primary"
+                      />
+                    </th>
+                    <th className="px-2.5 py-2.5 font-medium">Date</th>
+                    <th className="px-2.5 py-2.5 font-medium">Beneficiary &amp; Original Narration</th>
+                    <th className="px-2.5 py-2.5 font-medium">Debit (₹)</th>
+                    <th className="px-2.5 py-2.5 font-medium">Credit (₹)</th>
+                    <th className="w-8 px-1 py-2.5 text-center font-medium" title="Swap Debit/Credit">
+                      ⇄
+                    </th>
+                    <th className="px-2.5 py-2.5 font-medium">Category</th>
+                    <th className="px-2.5 py-2.5 font-medium">Validation</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border">
+                  {displayedPreviewRows.length === 0 ? (
+                    <tr>
+                      <td colSpan={8} className="px-4 py-10 text-center text-muted-foreground">
+                        No rows match this preview filter.
+                      </td>
+                    </tr>
+                  ) : (
+                    displayedPreviewRows.map((row) => (
+                      <tr
+                        key={row.tempId}
+                        className={
+                          row.validationErrors.length > 0
+                            ? 'bg-red-50/40 dark:bg-red-950/20'
+                            : row.isDuplicate
+                              ? 'bg-amber-50/40 dark:bg-amber-950/15 opacity-80'
+                              : 'hover:bg-secondary/30'
+                        }
+                      >
+                        <td className="px-3 py-2 align-top">
+                          <input
+                            type="checkbox"
+                            checked={row.selected}
+                            onChange={(e) =>
+                              updatePreviewRow(row.tempId, { selected: e.target.checked })
+                            }
+                            className="mt-1 accent-primary"
+                          />
+                        </td>
+                        <td className="px-2.5 py-2 align-top">
+                          <Input
+                            value={row.date}
+                            onChange={(e) => updatePreviewRow(row.tempId, { date: e.target.value })}
+                            className="h-7 w-28 px-2 font-mono text-xs"
+                            placeholder="YYYY-MM-DD"
+                          />
+                        </td>
+                        <td className="px-2.5 py-2 align-top">
+                          <Input
+                            value={row.beneficiary}
+                            onChange={(e) =>
+                              updatePreviewRow(row.tempId, { beneficiary: e.target.value })
+                            }
+                            className="h-7 min-w-44 px-2 text-xs font-medium"
+                          />
+                          <div
+                            className="mt-1 max-w-md truncate font-mono text-[11px] text-muted-foreground"
+                            title={row.originalNarration}
+                          >
+                            {row.originalNarration}
+                          </div>
+                        </td>
+                        <td className="px-2.5 py-2 align-top">
+                          <Input
+                            type="number"
+                            step="0.01"
+                            value={row.debit || ''}
+                            onChange={(e) =>
+                              updatePreviewRow(row.tempId, {
+                                debit: Math.max(0, Number(e.target.value) || 0),
+                              })
+                            }
+                            className="h-7 w-24 px-2 text-right font-mono text-xs tabular-nums"
+                          />
+                        </td>
+                        <td className="px-2.5 py-2 align-top">
+                          <Input
+                            type="number"
+                            step="0.01"
+                            value={row.credit || ''}
+                            onChange={(e) =>
+                              updatePreviewRow(row.tempId, {
+                                credit: Math.max(0, Number(e.target.value) || 0),
+                              })
+                            }
+                            className="h-7 w-24 px-2 text-right font-mono text-xs tabular-nums"
+                          />
+                        </td>
+                        <td className="px-1 py-2 text-center align-top">
+                          <button
+                            type="button"
+                            onClick={() => handleSwapRowDebitCredit(row.tempId)}
+                            className="rounded p-1 text-muted-foreground hover:bg-secondary hover:text-foreground cursor-pointer"
+                            title="Swap Debit and Credit for this row"
+                            aria-label="Swap debit and credit"
+                          >
+                            <ArrowLeftRight className="h-3.5 w-3.5" />
+                          </button>
+                        </td>
+                        <td className="px-2.5 py-2 align-top">
+                          <SelectNative
+                            value={row.categoryId || ''}
+                            onChange={(e) =>
+                              updatePreviewRow(row.tempId, {
+                                categoryId: e.target.value || undefined,
+                                categoryConfidence: e.target.value ? 'manual' : 'uncategorized',
+                              })
+                            }
+                            className="h-7 w-36 px-2 text-xs"
+                          >
+                            <option value="">
+                              {row.suggestedCategoryId
+                                ? `Review: ${categoryMap.get(row.suggestedCategoryId)?.name || 'Suggested'}`
+                                : 'Uncategorized'}
+                            </option>
+                            {categories.map((c) => (
+                              <option key={c.id} value={c.id}>
+                                {c.name}
+                              </option>
+                            ))}
+                          </SelectNative>
+                        </td>
+                        <td className="whitespace-nowrap px-2.5 py-2 align-top text-[11px]">
+                          {row.validationErrors.length > 0 ? (
+                            <span className="font-medium text-red-600 dark:text-red-400">
+                              {row.validationErrors[0]}
+                            </span>
+                          ) : row.isDuplicate ? (
+                            <span className="font-medium text-amber-600 dark:text-amber-400">
+                              Duplicate (Skipped)
+                            </span>
+                          ) : row.categoryConfidence === 'high' ? (
+                            <span
+                              className="font-mono tabular-nums text-emerald-600 dark:text-emerald-400"
+                              title={row.matchReason}
+                            >
+                              Valid · Auto {row.confidenceScore ?? 90}%
+                            </span>
+                          ) : row.categoryConfidence === 'review' ? (
+                            <span
+                              className="font-mono tabular-nums text-amber-600 dark:text-amber-400"
+                              title={row.matchReason}
+                            >
+                              Valid · Review {row.confidenceScore ?? 62}%
+                            </span>
+                          ) : (
+                            <span className="text-muted-foreground">Valid</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* STEP 4: Import Complete */}
+      {step === 'done' && importSummary && (
+        <Card className="mx-auto max-w-xl">
+          <CardContent className="flex flex-col items-center py-10 text-center">
+            <CheckCircle2 className="h-11 w-11 text-primary" />
+            <h2 className="mt-4 font-display text-xl font-semibold text-foreground">
+              Statement Imported Successfully
+            </h2>
+            <p className="mt-1 text-sm text-muted-foreground">
+              Saved locally to your browser IndexedDB storage. Original narrations preserved.
+            </p>
+
+            <div className="mt-6 grid w-full grid-cols-2 divide-x divide-border rounded-md border border-border bg-secondary/30 py-3 text-center sm:grid-cols-4">
+              <div className="px-2">
+                <div className="font-mono text-lg font-semibold tabular-nums text-foreground">
+                  {importSummary.imported}
+                </div>
+                <div className="text-[11px] text-muted-foreground">Imported</div>
+              </div>
+              <div className="px-2">
+                <div className="font-mono text-lg font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+                  {importSummary.autoCategorized}
+                </div>
+                <div className="text-[11px] text-muted-foreground">Auto-Categorized</div>
+              </div>
+              <div className="px-2">
+                <div className="font-mono text-lg font-semibold tabular-nums text-amber-600 dark:text-amber-400">
+                  {importSummary.reviewQueued}
+                </div>
+                <div className="text-[11px] text-muted-foreground">Review Queue</div>
+              </div>
+              <div className="px-2">
+                <div className="font-mono text-lg font-semibold tabular-nums text-muted-foreground">
+                  {importSummary.duplicatesSkipped}
+                </div>
+                <div className="text-[11px] text-muted-foreground">Duplicates Skipped</div>
+              </div>
+            </div>
+
+            {importSummary.transferMatchesFound > 0 && (
+              <p className="mt-3 text-xs text-muted-foreground">
+                Detected {importSummary.transferMatchesFound} potential internal transfer match
+                {importSummary.transferMatchesFound === 1 ? '' : 'es'} between your bank accounts.
+              </p>
+            )}
+
+            <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
+              <Button onClick={() => onNavigate('transactions')}>View Transactions</Button>
+              {importSummary.reviewQueued > 0 && (
+                <Button variant="outline" onClick={() => onNavigate('categories')}>
+                  Review Queue ({importSummary.reviewQueued})
+                </Button>
+              )}
+              <Button variant="outline" onClick={() => onNavigate('dashboard')}>
+                Open Dashboard
+              </Button>
+              <Button variant="ghost" onClick={resetWizard}>
+                Import Another Statement
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+      )}
+    </div>
+  );
+}

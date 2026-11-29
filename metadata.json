@@ -1,0 +1,6 @@
+{
+  "name": "BankLens",
+  "description": "Local-first multi-bank statement analyzer with offline PDF, Excel, and CSV import, smart categorization, people & merchant tracking, and internal transfer detection.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

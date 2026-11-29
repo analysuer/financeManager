@@ -1,0 +1,327 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { useLiveQuery } from 'dexie-react-hooks';
+import { Toaster, toast } from 'sonner';
+import { Info, FileUp, RotateCcw } from 'lucide-react';
+import { registerSW } from 'virtual:pwa-register';
+import { clearDemoDataOnly, db } from './db/database';
+import { seedDemoDatasetIfFresh } from './db/demoData';
+import type { NavPage, TransactionFilterState } from './types/finance';
+import { isReviewQueueTx, isUncategorizedTx } from './lib/utils';
+import { Sidebar } from './components/layout/Sidebar';
+import { Header } from './components/layout/Header';
+import { OfflineNoticeBanner } from './components/PWAControls';
+import { DashboardPage } from './pages/DashboardPage';
+import { TransactionsPage } from './pages/TransactionsPage';
+import { ImportPage } from './pages/ImportPage';
+import { AccountsPage } from './pages/AccountsPage';
+import { CategoriesRulesPage } from './pages/CategoriesRulesPage';
+import { PeopleMerchantsPage } from './pages/PeopleMerchantsPage';
+import { TransfersPage } from './pages/TransfersPage';
+import { AnalyticsPage } from './pages/AnalyticsPage';
+import { SettingsBackupPage } from './pages/SettingsBackupPage';
+import { Button } from './components/ui/button';
+
+const DEFAULT_FILTERS: TransactionFilterState = {
+  accountId: 'all',
+  bankName: 'all',
+  direction: 'all',
+  categoryId: 'all',
+  search: '',
+  entityId: 'all',
+  dateFrom: '',
+  dateTo: '',
+  minAmount: '',
+  maxAmount: '',
+  includeInternalTransfers: true,
+  transactionType: 'all',
+};
+
+export default function App() {
+  const [ready, setReady] = useState(false);
+  const [activePage, setActivePage] = useState<NavPage>('dashboard');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [selectedAccountId, setSelectedAccountId] = useState<string>('all');
+  const [txFilters, setTxFilters] = useState<TransactionFilterState>(DEFAULT_FILTERS);
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = window.localStorage.getItem('banklens-theme');
+      if (saved === 'dark' || saved === 'light') return saved;
+    }
+    return 'light';
+  });
+
+  // Sync Tailwind dark class on <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'dark') root.classList.add('dark');
+    else root.classList.remove('dark');
+    window.localStorage.setItem('banklens-theme', theme);
+  }, [theme]);
+
+  // Register offline service worker (auto-caches app shell, PDF.js worker, and assets)
+  useEffect(() => {
+    try {
+      registerSW({
+        immediate: true,
+        onOfflineReady() {
+          // Silently cached and ready for offline operation
+        },
+      });
+    } catch {
+      // Service workers may be unavailable in restricted contexts; IndexedDB remains local-first
+    }
+  }, []);
+
+  // Initialize IndexedDB & seed realistic demo data only on first fresh launch
+  useEffect(() => {
+    let mounted = true;
+    seedDemoDatasetIfFresh()
+      .catch((err) => {
+        console.error('Database initialization error:', err);
+      })
+      .finally(() => {
+        if (mounted) setReady(true);
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  // Reactive IndexedDB queries via Dexie
+  const accounts = useLiveQuery(() => db.accounts.toArray(), [], []);
+  const transactions = useLiveQuery(() => db.transactions.toArray(), [], []);
+  const categories = useLiveQuery(() => db.categories.toArray(), [], []);
+  const rules = useLiveQuery(() => db.rules.toArray(), [], []);
+  const entities = useLiveQuery(() => db.entities.toArray(), [], []);
+  const transferSuggestions = useLiveQuery(() => db.transferSuggestions.toArray(), [], []);
+  const importBatches = useLiveQuery(() => db.importBatches.toArray(), [], []);
+  const modeRecord = useLiveQuery(() => db.appMeta.get('mode'), []);
+
+  const isDemoMode = useMemo(() => {
+    if (modeRecord?.value === 'live') return false;
+    return transactions.some((t) => t.isDemo) || accounts.some((a) => a.isDemo);
+  }, [modeRecord, transactions, accounts]);
+
+  // Keep selectedAccountId valid if an account is deleted or demo data cleared
+  useEffect(() => {
+    if (selectedAccountId !== 'all' && !accounts.some((a) => a.id === selectedAccountId)) {
+      setSelectedAccountId('all');
+    }
+  }, [accounts, selectedAccountId]);
+
+  const sidebarCounts = useMemo(() => {
+    let uncategorized = 0;
+    let reviewQueue = 0;
+    for (const tx of transactions) {
+      if (isReviewQueueTx(tx)) reviewQueue++;
+      else if (isUncategorizedTx(tx)) uncategorized++;
+    }
+    const pendingTransfers = transferSuggestions.filter((s) => s.status === 'pending').length;
+    return {
+      uncategorized,
+      reviewQueue,
+      pendingTransfers,
+      accounts: accounts.length,
+    };
+  }, [transactions, transferSuggestions, accounts.length]);
+
+  const handleGlobalAccountChange = (accId: string) => {
+    setSelectedAccountId(accId);
+    setTxFilters((prev) => ({ ...prev, accountId: accId }));
+  };
+
+  const handleDrillDown = (partialFilter: Partial<TransactionFilterState>) => {
+    setTxFilters({
+      ...DEFAULT_FILTERS,
+      accountId: selectedAccountId,
+      ...partialFilter,
+    });
+    setActivePage('transactions');
+  };
+
+  const handleViewAccountTransactions = (accountId: string) => {
+    setSelectedAccountId(accountId);
+    setTxFilters({
+      ...DEFAULT_FILTERS,
+      accountId,
+    });
+    setActivePage('transactions');
+  };
+
+  const handleClearDemoQuick = async () => {
+    await clearDemoDataOnly();
+    setSelectedAccountId('all');
+    setTxFilters(DEFAULT_FILTERS);
+    toast.success('Sample demo data cleared. Ready for your bank statements.');
+  };
+
+  if (!ready) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-background text-sm text-muted-foreground">
+        Initializing BankLens local storage...
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex min-h-screen bg-background text-foreground">
+      <Toaster position="bottom-right" richColors theme={theme} />
+
+      <Sidebar
+        activePage={activePage}
+        onNavigate={setActivePage}
+        counts={sidebarCounts}
+        mobileOpen={mobileMenuOpen}
+        onCloseMobile={() => setMobileMenuOpen(false)}
+      />
+
+      <div className="flex min-w-0 flex-1 flex-col">
+        <Header
+          activePage={activePage}
+          accounts={accounts}
+          selectedAccountId={selectedAccountId}
+          onSelectAccount={handleGlobalAccountChange}
+          onOpenImport={() => setActivePage('import')}
+          theme={theme}
+          onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+          onOpenMobileMenu={() => setMobileMenuOpen(true)}
+        />
+
+        <OfflineNoticeBanner />
+
+        {/* Distinct Demo Mode Banner (never confuses sample data with imported user data) */}
+        {isDemoMode && (
+          <div className="border-b border-border bg-secondary/60 px-4 py-2.5 sm:px-6">
+            <div className="mx-auto flex max-w-[1440px] flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex items-center gap-2 text-xs text-foreground">
+                <Info className="h-4 w-4 shrink-0 text-primary" />
+                <span>
+                  <strong>Sample Demo Data Active</strong> — Viewing realistic multi-bank sample statements (HDFC, SBI, ICICI). Importing your own statement automatically clears demo data first.
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 px-2.5 text-xs"
+                  onClick={handleClearDemoQuick}
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  Clear Demo Data
+                </Button>
+                <Button
+                  size="sm"
+                  className="h-7 px-2.5 text-xs"
+                  onClick={() => setActivePage('import')}
+                >
+                  <FileUp className="h-3 w-3" />
+                  Import My Statement
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        <main className="flex-1 px-4 py-6 sm:px-6">
+          <div className="mx-auto max-w-[1440px]">
+            {activePage === 'dashboard' && (
+              <DashboardPage
+                accounts={accounts}
+                transactions={transactions}
+                categories={categories}
+                entities={entities}
+                selectedAccountId={selectedAccountId}
+                onNavigate={setActivePage}
+                onDrillDown={handleDrillDown}
+              />
+            )}
+
+            {activePage === 'transactions' && (
+              <TransactionsPage
+                accounts={accounts}
+                transactions={transactions}
+                categories={categories}
+                entities={entities}
+                filters={txFilters}
+                onChangeFilters={setTxFilters}
+                onResetFilters={() =>
+                  setTxFilters({ ...DEFAULT_FILTERS, accountId: selectedAccountId })
+                }
+              />
+            )}
+
+            {activePage === 'import' && (
+              <ImportPage
+                accounts={accounts}
+                categories={categories}
+                rules={rules}
+                entities={entities}
+                isDemoMode={isDemoMode}
+                onNavigate={setActivePage}
+              />
+            )}
+
+            {activePage === 'accounts' && (
+              <AccountsPage
+                accounts={accounts}
+                transactions={transactions}
+                isDemoMode={isDemoMode}
+                onViewAccountTransactions={handleViewAccountTransactions}
+              />
+            )}
+
+            {activePage === 'categories' && (
+              <CategoriesRulesPage
+                categories={categories}
+                rules={rules}
+                transactions={transactions}
+              />
+            )}
+
+            {activePage === 'people' && (
+              <PeopleMerchantsPage
+                accounts={accounts}
+                transactions={transactions}
+                categories={categories}
+                entities={entities}
+                isDemoMode={isDemoMode}
+                onDrillDown={handleDrillDown}
+              />
+            )}
+
+            {activePage === 'transfers' && (
+              <TransfersPage
+                accounts={accounts}
+                transactions={transactions}
+                suggestions={transferSuggestions}
+              />
+            )}
+
+            {activePage === 'analytics' && (
+              <AnalyticsPage
+                accounts={accounts}
+                transactions={transactions}
+                categories={categories}
+                entities={entities}
+                selectedAccountId={selectedAccountId}
+                onDrillDown={handleDrillDown}
+              />
+            )}
+
+            {activePage === 'settings' && (
+              <SettingsBackupPage
+                accounts={accounts}
+                transactions={transactions}
+                categories={categories}
+                rules={rules}
+                entities={entities}
+                importBatches={importBatches}
+                isDemoMode={isDemoMode}
+              />
+            )}
+          </div>
+        </main>
+      </div>
+    </div>
+  );
+}
