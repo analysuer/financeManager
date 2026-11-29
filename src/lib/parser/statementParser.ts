@@ -1,9 +1,14 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import type { BankCode, ExtractionDiagnostics } from '../../types/finance';
 import {
   buildPreviewRowsFromTabular,
+  buildPreviewRowsFromTabularWithDiagnostics,
   buildTabularDataAtHeaderRow,
+  computeBalanceReconciliation,
+  detectBankFromPdfLines,
   detectHeaderRowIndex,
+  detectPerPageColumnGeometry,
   generateSampleBankCsv,
   inferColumnMapping,
   parseCsvText,
@@ -12,10 +17,13 @@ import {
   parseLinesToPreviewRows,
   parsePdfPositionedLines,
   recomputePreviewDuplicates,
+  reconstructPdfPositionedLines,
   type ColumnMapping,
   type PdfExtractionResult,
   type PdfPositionedLine,
+  type RawPdfTextItem,
   type RawTabularData,
+  type TabularExtractionResult,
 } from './statementCore';
 
 // Use Vite-resolved static worker asset URL so PDF.js works reliably offline in dev and production builds
@@ -23,8 +31,12 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 export {
   buildPreviewRowsFromTabular,
+  buildPreviewRowsFromTabularWithDiagnostics,
   buildTabularDataAtHeaderRow,
+  computeBalanceReconciliation,
+  detectBankFromPdfLines,
   detectHeaderRowIndex,
+  detectPerPageColumnGeometry,
   generateSampleBankCsv,
   inferColumnMapping,
   parseCsvText,
@@ -33,8 +45,44 @@ export {
   parseLinesToPreviewRows,
   parsePdfPositionedLines,
   recomputePreviewDuplicates,
+  reconstructPdfPositionedLines,
 };
-export type { ColumnMapping, PdfExtractionResult, PdfPositionedLine, RawTabularData };
+export type {
+  ColumnMapping,
+  PdfExtractionResult,
+  PdfPositionedLine,
+  RawPdfTextItem,
+  RawTabularData,
+  TabularExtractionResult,
+};
+
+function createEmptyPdfDiagnostics(
+  bankHint: BankCode,
+  pageCount: number,
+  reason: string
+): ExtractionDiagnostics {
+  return {
+    fileType: 'pdf',
+    detectedBank: bankHint,
+    strategyUsed: 'None (Extraction Stopped)',
+    totalPages: pageCount,
+    totalRowsDetected: 0,
+    successfullyParsed: 0,
+    validCount: 0,
+    invalidCount: 0,
+    skippedRows: 0,
+    duplicateCount: 0,
+    parsingErrors: [reason],
+    unrecognizedRows: [],
+    balanceReconciliation: {
+      status: 'unavailable',
+      totalDebits: 0,
+      totalCredits: 0,
+      rowLevelMismatches: 0,
+      chronologicalOrder: 'unknown',
+    },
+  };
+}
 
 export async function parseCsvFile(file: File): Promise<RawTabularData> {
   const text = await file.text();
@@ -56,60 +104,53 @@ export async function extractPdfPositionedLinesFromBuffer(
   });
   const pdf = await loadingTask.promise;
 
-  const allLines: PdfPositionedLine[] = [];
+  const rawPages: Array<{ pageNum: number; items: RawPdfTextItem[] }> = [];
   let totalChars = 0;
 
   for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
     const page = await pdf.getPage(pageNum);
     const textContent = await page.getTextContent();
-
-    const lineBuckets: Array<{ y: number; items: Array<{ x: number; width: number; str: string }> }> = [];
+    const pageItems: RawPdfTextItem[] = [];
 
     for (const item of textContent.items) {
       if (!('str' in item)) continue;
-      const str = item.str.trim();
-      if (!str) continue;
-      totalChars += str.length;
+      const str = item.str;
+      if (!str || !str.trim()) continue;
+      totalChars += str.trim().length;
+
       const tx = item.transform;
       const x = tx[4];
       const y = tx[5];
-      const width = typeof item.width === 'number' ? item.width : str.length * 5;
+      const height =
+        (typeof item.height === 'number' && item.height > 1 ? item.height : 0) ||
+        Math.hypot(tx[2], tx[3]) ||
+        Math.abs(tx[3]) ||
+        Math.abs(tx[0]) ||
+        9;
+      const width =
+        typeof item.width === 'number' && item.width > 0
+          ? item.width
+          : str.trim().length * (height * 0.52);
 
-      let bucket = lineBuckets.find((b) => Math.abs(b.y - y) <= 3.5);
-      if (!bucket) {
-        bucket = { y, items: [] };
-        lineBuckets.push(bucket);
-      }
-      bucket.items.push({ x, width, str });
+      pageItems.push({ x, y, width, height, str });
     }
 
-    // Sort top-to-bottom (higher Y first in PDF space)
-    lineBuckets.sort((a, b) => b.y - a.y);
-
-    for (const bucket of lineBuckets) {
-      bucket.items.sort((a, b) => a.x - b.x);
-      const lineText = bucket.items.map((i) => i.str).join(' ').trim();
-      if (lineText) {
-        allLines.push({
-          y: bucket.y,
-          pageNum,
-          text: lineText,
-          items: bucket.items,
-        });
-      }
-    }
+    rawPages.push({ pageNum, items: pageItems });
   }
 
-  return { pageCount: pdf.numPages, totalChars, lines: allLines };
+  const lines = reconstructPdfPositionedLines(rawPages);
+  return { pageCount: pdf.numPages, totalChars, lines };
 }
 
 export async function parsePdfFile(
   file: File,
   accountId: string,
   existingHashes: Set<string>,
-  password?: string
+  password?: string,
+  bankPresetHint?: BankCode
 ): Promise<PdfExtractionResult> {
   const arrayBuffer = await file.arrayBuffer();
+  const safeHint: BankCode = bankPresetHint || 'GENERIC';
 
   try {
     const { pageCount, totalChars, lines } = await extractPdfPositionedLinesFromBuffer(
@@ -122,6 +163,8 @@ export async function parsePdfFile(
     const rawLines = lines.map((l) => l.text);
 
     if (isScannedLikely) {
+      const warning =
+        'This PDF appears to be a scanned image or contains no selectable text layer. BankLens never fabricates transactions. You can run local browser OCR below or export a CSV/Excel statement from your bank.';
       return {
         fileType: 'pdf',
         pageCount,
@@ -129,16 +172,33 @@ export async function parsePdfFile(
         isScannedLikely: true,
         rawLines,
         parsedRows: [],
-        warning:
-          'This PDF appears to be a scanned image or contains no selectable text layer. BankLens never fabricates transactions. You can run local browser OCR below or export a CSV/Excel statement from your bank.',
+        diagnostics: createEmptyPdfDiagnostics(safeHint, pageCount, warning),
+        warning,
       };
     }
 
-    const { rows, detectedColumns, openingBalance } = parsePdfPositionedLines(
-      lines,
-      accountId,
-      existingHashes
-    );
+    const { rows, detectedColumns, openingBalance, closingBalance, diagnostics } =
+      parsePdfPositionedLines(lines, accountId, existingHashes, bankPresetHint, pageCount);
+
+    let warning: string | undefined;
+    if (rows.length === 0) {
+      warning =
+        'Selectable text was extracted locally from this PDF, but no rows matched a valid date-and-amount bank transaction format. Inspect the extraction diagnostics and raw lines below, or export CSV/Excel from netbanking.';
+    } else if (diagnostics.validCount === 0) {
+      warning =
+        'Rows were detected, but none passed validation. Review and fix the highlighted validation issues below before importing.';
+    } else if (
+      diagnostics.balanceReconciliation.status === 'mismatch' &&
+      diagnostics.balanceReconciliation.discrepancy !== undefined
+    ) {
+      warning = `Opening/closing balance reconciliation detected a ₹${Math.abs(
+        diagnostics.balanceReconciliation.discrepancy
+      ).toFixed(2)} discrepancy. Inspect unrecognized rows or verify debit/credit signs before importing.`;
+    } else if (diagnostics.unrecognizedRows.length > 0) {
+      warning = `${diagnostics.unrecognizedRows.length} unrecognized row${
+        diagnostics.unrecognizedRows.length === 1 ? '' : 's'
+      } were captured for review — inspect the Diagnostics panel below to ensure no transactions were missed.`;
+    }
 
     return {
       fileType: 'pdf',
@@ -149,18 +209,17 @@ export async function parsePdfFile(
       parsedRows: rows,
       detectedColumns,
       openingBalance,
-      warning:
-        rows.length === 0
-          ? 'Selectable text was extracted locally from this PDF, but no rows matched a date-and-amount bank transaction format. Inspect the extracted text below or export CSV/Excel from netbanking.'
-          : undefined,
+      closingBalance,
+      diagnostics,
+      warning,
     };
   } catch (err: unknown) {
     const errName = (err as { name?: string })?.name || '';
     const errMsg = (err as { message?: string })?.message || '';
-    if (
-      errName === 'PasswordException' ||
-      /password/i.test(errMsg)
-    ) {
+    if (errName === 'PasswordException' || /password/i.test(errMsg)) {
+      const warning = password
+        ? 'Incorrect PDF password. Please check your bank statement password (usually DOB, PAN, or Customer ID) and try again.'
+        : 'This PDF statement is password-protected. Enter the statement password below to unlock it locally in your browser.';
       return {
         fileType: 'pdf',
         pageCount: 0,
@@ -169,9 +228,8 @@ export async function parsePdfFile(
         isPasswordProtected: true,
         rawLines: [],
         parsedRows: [],
-        warning: password
-          ? 'Incorrect PDF password. Please check your bank statement password (usually DOB, PAN, or Customer ID) and try again.'
-          : 'This PDF statement is password-protected. Enter the statement password below to unlock it locally in your browser.',
+        diagnostics: createEmptyPdfDiagnostics(safeHint, 0, warning),
+        warning,
       };
     }
     throw err;
@@ -187,7 +245,8 @@ export async function runLocalPdfOcr(
   accountId: string,
   existingHashes: Set<string>,
   onProgress?: (status: string, progressPct: number) => void,
-  password?: string
+  password?: string,
+  bankPresetHint?: BankCode
 ): Promise<PdfExtractionResult> {
   const Tesseract = await import('tesseract.js');
   const arrayBuffer = await file.arrayBuffer();
@@ -197,7 +256,8 @@ export async function runLocalPdfOcr(
   }).promise;
 
   const maxPages = Math.min(pdf.numPages, 12);
-  const allLines: string[] = [];
+  const allRawLines: string[] = [];
+  const positionedOcrLines: PdfPositionedLine[] = [];
   let totalChars = 0;
 
   onProgress?.('Initializing local OCR engine...', 5);
@@ -238,19 +298,38 @@ export async function runLocalPdfOcr(
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter(Boolean);
-    allLines.push(...lines);
+    allRawLines.push(...lines);
+    lines.forEach((lineText, idx) => {
+      positionedOcrLines.push({
+        y: 1000 - idx * 14,
+        pageNum: p,
+        text: lineText,
+        items: [],
+      });
+    });
   }
 
   onProgress?.('Parsing extracted OCR rows...', 98);
-  const parsedRows = parseLinesToPreviewRows(allLines, accountId, existingHashes);
+  const { rows: parsedRows, detectedColumns, openingBalance, closingBalance, diagnostics } =
+    parsePdfPositionedLines(
+      positionedOcrLines,
+      accountId,
+      existingHashes,
+      bankPresetHint,
+      maxPages
+    );
 
   return {
     fileType: 'pdf',
     pageCount: pdf.numPages,
     extractedTextChars: totalChars,
     isScannedLikely: false,
-    rawLines: allLines,
+    rawLines: allRawLines,
     parsedRows,
+    detectedColumns,
+    openingBalance,
+    closingBalance,
+    diagnostics,
     warning:
       parsedRows.length === 0
         ? 'Local OCR completed, but no valid date-and-amount transaction rows could be reliably recognized. Inspect the OCR text below or use a CSV/Excel statement.'

@@ -118,14 +118,14 @@ export function normalizeNarration(raw: string): string {
 
 export function detectTransactionType(raw: string): TransactionType {
   const u = raw.toUpperCase();
-  if (/\bUPI\b|UPI\/|UPI-/.test(u)) return 'UPI';
-  if (/\bIMPS\b|IMPS\/|IMPS-/.test(u)) return 'IMPS';
+  if (/\bUPI(?:AR|AB|OUT|IN)?\b|UPI\/|UPI-/.test(u)) return 'UPI';
+  if (/\bIMPS\b|IMPS\/|IMPS-|MMT\/IMPS/.test(u)) return 'IMPS';
   if (/\bNEFT\b|NEFT\/|NEFT-/.test(u)) return 'NEFT';
   if (/\bRTGS\b|RTGS\/|RTGS-/.test(u)) return 'RTGS';
   if (/\b(ACH|NACH|ECS|SI-|AUTODEBIT|AUTO DEBIT|MANDATE)\b/.test(u)) return 'AUTO_DEBIT';
-  if (/\b(ATM|ATW|CASH WDL|NFS\/CASH)\b/.test(u)) return 'ATM';
-  if (/\b(POS|ECOM|CARD|VISA|MASTERCARD|RUPAY|DEBIT CARD)\b/.test(u)) return 'CARD';
-  if (/\b(CHQ|CHEQUE|CLG)\b/.test(u)) return 'CHEQUE';
+  if (/\b(ATM|ATW|NWD|EAW|CASH\s+WDL|NFS\/CASH|ATM[-/])\b|(?:^|[\s/])(?:ATW|NWD|EAW)-/.test(u)) return 'ATM';
+  if (/\b(POS|ECOM|CARD|VISA|MASTERCARD|RUPAY|DEBIT\s+CARD|VPS|IPS|ME\s+DC)\b|(?:^|[\s/])(?:POS|VPS|IPS)[-/]/.test(u)) return 'CARD';
+  if (/\b(CHQ|CHEQUE|CLG|IW\s+CLG|OW\s+CLG|CTS\s+CLG|BY\s+CLG|TO\s+CLG)\b|CHQ[-/]|CLG[-/]/.test(u)) return 'CHEQUE';
   if (/\b(INT\.PD|INTEREST|SB INT|CREDIT INTEREST)\b/.test(u)) return 'INTEREST';
   if (/\b(CHG|CHARGES|SMS FEE|AMC|MIN BAL|PENALTY|GST ON|SERVICE CHARGE)\b/.test(u)) return 'CHARGES';
   if (/\b(CASH DEP|CASH DEPOSIT)\b/.test(u)) return 'CASH';
@@ -146,9 +146,10 @@ export function extractUpiId(raw: string): string | undefined {
 
 export function extractReferenceNo(raw: string): string | undefined {
   const patterns = [
-    /\b(?:UTR|RRN|REF)[:\s/-]*([A-Z0-9]{10,22})\b/i,
+    /\b(?:UTR|RRN|REF(?:\s*NO\.?)?)[:\s/-]*([A-Z0-9]{8,22})\b/i,
     /\b([A-Z]{4}[A-Z0-9]{12,18})\b/,
     /\b(\d{12})\b/,
+    /\b(?:CHQ|CHEQUE)(?:\s*NO\.?)?[:\s/#-]*(\d{5,9})\b/i,
   ];
   for (const regex of patterns) {
     const m = raw.match(regex);

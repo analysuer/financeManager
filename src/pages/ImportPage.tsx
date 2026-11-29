@@ -22,13 +22,16 @@ import type {
   CategorizationRule,
   Category,
   Entity,
+  ExtractionDiagnostics,
   NavPage,
   ParsedRowPreview,
   Transaction,
+  UnrecognizedRow,
 } from '../types/finance';
 import {
-  buildPreviewRowsFromTabular,
+  buildPreviewRowsFromTabularWithDiagnostics,
   buildTabularDataAtHeaderRow,
+  computeBalanceReconciliation,
   generateSampleBankCsv,
   inferColumnMapping,
   parseCsvFile,
@@ -106,6 +109,9 @@ export function ImportPage({
   });
 
   const [pdfResult, setPdfResult] = useState<PdfExtractionResult | null>(null);
+  const [extractionDiagnostics, setExtractionDiagnostics] =
+    useState<ExtractionDiagnostics | null>(null);
+  const [showDiagnosticsDetails, setShowDiagnosticsDetails] = useState(false);
   const [pdfPassword, setPdfPassword] = useState('');
   const [showRawPdfText, setShowRawPdfText] = useState(false);
   const [ocrProgress, setOcrProgress] = useState<{ active: boolean; status: string; pct: number }>({
@@ -199,6 +205,8 @@ export function ImportPage({
     setFile(selectedFile);
     setFileType(ext as 'csv' | 'xlsx' | 'xls' | 'pdf');
     setPdfResult(null);
+    setExtractionDiagnostics(null);
+    setShowDiagnosticsDetails(false);
     setPdfPassword('');
     setShowRawPdfText(false);
     setTabularData(null);
@@ -239,8 +247,18 @@ export function ImportPage({
         setMapping(inferColumnMapping(data.headers, guessedBank));
         setStep('map');
       } else if (ext === 'pdf') {
-        const res = await parsePdfFile(selectedFile, selectedAccountId, existingHashes);
+        const res = await parsePdfFile(
+          selectedFile,
+          selectedAccountId,
+          existingHashes,
+          undefined,
+          guessedBank
+        );
         setPdfResult(res);
+        setExtractionDiagnostics(res.diagnostics);
+        if (res.diagnostics.detectedBank !== 'GENERIC') {
+          setBankPreset(res.diagnostics.detectedBank);
+        }
         if (res.parsedRows.length > 0) {
           setPreviewRows(enrichPreviewWithRules(res.parsedRows));
           setStep('preview');
@@ -266,16 +284,36 @@ export function ImportPage({
     setIsProcessing(true);
     try {
       const existingHashes = await getExistingHashesForAccount(selectedAccountId);
-      const res = await parsePdfFile(file, selectedAccountId, existingHashes, pdfPassword.trim());
+      const res = await parsePdfFile(
+        file,
+        selectedAccountId,
+        existingHashes,
+        pdfPassword.trim(),
+        bankPreset
+      );
       setPdfResult(res);
+      setExtractionDiagnostics(res.diagnostics);
+      if (res.diagnostics.detectedBank !== 'GENERIC') {
+        setBankPreset(res.diagnostics.detectedBank);
+      }
       if (res.parsedRows.length > 0) {
         setPreviewRows(enrichPreviewWithRules(res.parsedRows));
         setStep('preview');
-        toast.success(`Unlocked PDF locally and extracted ${res.parsedRows.length} transactions.`);
+        if (res.diagnostics.validCount > 0) {
+          toast.success(
+            `Unlocked PDF locally and extracted ${res.diagnostics.validCount} valid transaction${
+              res.diagnostics.validCount === 1 ? '' : 's'
+            } across ${res.pageCount} page${res.pageCount === 1 ? '' : 's'}.`
+          );
+        } else {
+          toast.warning(
+            'PDF unlocked, but extracted rows have validation issues that require review before importing.'
+          );
+        }
       } else if (res.isPasswordProtected) {
         toast.error(res.warning || 'Incorrect PDF password.');
       } else {
-        toast.warning(res.warning || 'PDF unlocked, but no structured rows were found.');
+        toast.warning(res.warning || 'PDF unlocked, but no structured transaction rows were found.');
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to unlock PDF.');
@@ -330,12 +368,16 @@ export function ImportPage({
     }
 
     const existingHashes = await getExistingHashesForAccount(selectedAccountId);
-    const built = buildPreviewRowsFromTabular({
+    const { rows: built, diagnostics } = buildPreviewRowsFromTabularWithDiagnostics({
       rows: tabularData.rows,
       mapping,
       accountId: selectedAccountId,
       existingHashes,
+      fileType: fileType === 'pdf' ? 'csv' : fileType,
+      bankPreset,
     });
+
+    setExtractionDiagnostics(diagnostics);
 
     if (built.length === 0) {
       toast.warning(
@@ -361,15 +403,25 @@ export function ImportPage({
         (status, pct) => {
           setOcrProgress({ active: true, status, pct });
         },
-        pdfPassword.trim() || undefined
+        pdfPassword.trim() || undefined,
+        bankPreset
       );
       setPdfResult(res);
+      setExtractionDiagnostics(res.diagnostics);
       if (res.parsedRows.length > 0) {
         setPreviewRows(enrichPreviewWithRules(res.parsedRows));
         setStep('preview');
-        toast.success(
-          `Local OCR extracted ${res.parsedRows.length} rows. Please verify before importing.`
-        );
+        if (res.diagnostics.validCount > 0) {
+          toast.success(
+            `Local OCR extracted ${res.diagnostics.validCount} valid row${
+              res.diagnostics.validCount === 1 ? '' : 's'
+            }. Please verify before importing.`
+          );
+        } else {
+          toast.warning(
+            'Local OCR found candidate rows, but all require manual review to fix validation issues.'
+          );
+        }
       } else {
         toast.warning(res.warning || 'OCR could not find structured transaction rows.');
       }
@@ -378,6 +430,47 @@ export function ImportPage({
     } finally {
       setOcrProgress({ active: false, status: '', pct: 0 });
     }
+  };
+
+  const handlePromoteUnrecognizedRow = async (unrec: UnrecognizedRow) => {
+    const existingHashes = await getExistingHashesForAccount(selectedAccountId);
+    const parsed = parseNarration(unrec.rawText);
+    const draftRow: ParsedRowPreview = {
+      tempId: generateId('manualrow'),
+      date: '',
+      originalNarration: unrec.rawText,
+      description: parsed.description,
+      beneficiary: parsed.beneficiary,
+      upiId: parsed.upiId,
+      referenceNo: parsed.referenceNo,
+      debit: 0,
+      credit: 0,
+      transactionType: parsed.transactionType,
+      dedupeHash: '',
+      isDuplicate: false,
+      selected: false,
+      validationErrors: ['Invalid date (YYYY-MM-DD)', 'Amount is zero'],
+      categoryConfidence: 'uncategorized',
+      pageNum: unrec.pageNum,
+      rawRowText: unrec.rawText,
+    };
+
+    setPreviewRows((prev) =>
+      recomputePreviewDuplicates([draftRow, ...prev], selectedAccountId, existingHashes)
+    );
+    setExtractionDiagnostics((prev) =>
+      prev
+        ? {
+            ...prev,
+            unrecognizedRows: prev.unrecognizedRows.filter(
+              (u) => !(u.rowIndex === unrec.rowIndex && u.rawText === unrec.rawText)
+            ),
+          }
+        : prev
+    );
+    setPreviewFilter('errors');
+    setStep('preview');
+    toast.info('Moved unrecognized row to the top of the preview table for inline editing.');
   };
 
   const updatePreviewRow = async (tempId: string, patch: Partial<ParsedRowPreview>) => {
@@ -430,6 +523,24 @@ export function ImportPage({
     }
     return { selected, duplicates, invalid, validCount, totalDebit, totalCredit };
   }, [previewRows]);
+
+  const liveReconciliation = useMemo(() => {
+    if (previewRows.length === 0) return extractionDiagnostics?.balanceReconciliation ?? null;
+    const printedOpening =
+      extractionDiagnostics?.balanceReconciliation.openingBalanceSource === 'printed'
+        ? extractionDiagnostics.balanceReconciliation.openingBalance
+        : undefined;
+    const printedClosing =
+      extractionDiagnostics?.balanceReconciliation.closingBalanceSource === 'printed'
+        ? extractionDiagnostics.balanceReconciliation.closingBalance
+        : undefined;
+    return computeBalanceReconciliation({
+      rows: previewRows,
+      printedOpeningBalance: printedOpening,
+      printedClosingBalance: printedClosing,
+      chronologicalOrder: extractionDiagnostics?.balanceReconciliation.chronologicalOrder,
+    });
+  }, [previewRows, extractionDiagnostics]);
 
   const displayedPreviewRows = useMemo(() => {
     switch (previewFilter) {
@@ -649,6 +760,8 @@ export function ImportPage({
     setFile(null);
     setTabularData(null);
     setPdfResult(null);
+    setExtractionDiagnostics(null);
+    setShowDiagnosticsDetails(false);
     setPdfPassword('');
     setShowRawPdfText(false);
     setPreviewRows([]);
@@ -1053,6 +1166,73 @@ export function ImportPage({
               </div>
             )}
 
+            {/* Extraction Diagnostics Summary on 0-row PDF */}
+            {pdfResult.diagnostics && !pdfResult.isPasswordProtected && (
+              <div className="grid grid-cols-2 divide-x divide-y divide-border rounded-md border border-border bg-secondary/20 text-xs sm:grid-cols-5 sm:divide-y-0">
+                <div className="px-3 py-2">
+                  <div className="text-[11px] text-muted-foreground">Pages Processed</div>
+                  <div className="font-mono font-semibold tabular-nums text-foreground">
+                    {pdfResult.diagnostics.totalPages}
+                  </div>
+                </div>
+                <div className="px-3 py-2">
+                  <div className="text-[11px] text-muted-foreground">Detected Strategy</div>
+                  <div className="truncate font-medium text-foreground" title={pdfResult.diagnostics.strategyUsed}>
+                    {pdfResult.diagnostics.detectedBank}
+                  </div>
+                </div>
+                <div className="px-3 py-2">
+                  <div className="text-[11px] text-muted-foreground">Rows Detected</div>
+                  <div className="font-mono font-semibold tabular-nums text-foreground">
+                    {pdfResult.diagnostics.totalRowsDetected}
+                  </div>
+                </div>
+                <div className="px-3 py-2">
+                  <div className="text-[11px] text-muted-foreground">Skipped Headers</div>
+                  <div className="font-mono font-semibold tabular-nums text-muted-foreground">
+                    {pdfResult.diagnostics.skippedRows}
+                  </div>
+                </div>
+                <div className="px-3 py-2">
+                  <div className="text-[11px] text-muted-foreground">Unrecognized Rows</div>
+                  <div className="font-mono font-semibold tabular-nums text-amber-600 dark:text-amber-400">
+                    {pdfResult.diagnostics.unrecognizedRows.length}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Unrecognized rows captured when 0 transactions parsed */}
+            {pdfResult.diagnostics && pdfResult.diagnostics.unrecognizedRows.length > 0 && (
+              <div className="rounded-md border border-border">
+                <div className="border-b border-border bg-secondary/40 px-3.5 py-2 text-xs font-medium text-foreground">
+                  Unrecognized Candidate Rows ({pdfResult.diagnostics.unrecognizedRows.length})
+                </div>
+                <div className="max-h-48 divide-y divide-border overflow-auto text-xs">
+                  {pdfResult.diagnostics.unrecognizedRows.slice(0, 25).map((u, idx) => (
+                    <div key={idx} className="flex items-start justify-between gap-3 px-3.5 py-2">
+                      <div className="min-w-0">
+                        <div className="font-mono text-[11px] text-foreground break-all">
+                          {u.pageNum ? `[P${u.pageNum}] ` : ''}
+                          {u.rawText}
+                        </div>
+                        <div className="text-[11px] text-amber-700 dark:text-amber-400">{u.reason}</div>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-7 shrink-0 px-2 text-[11px]"
+                        onClick={() => handlePromoteUnrecognizedRow(u)}
+                      >
+                        + Add to Fix
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {/* Raw Extracted Text Inspector (for transparency on unsupported PDFs) */}
             {pdfResult.rawLines.length > 0 && (
               <div className="rounded-md border border-border">
@@ -1148,6 +1328,175 @@ export function ImportPage({
             {pdfResult?.warning && (
               <div className="rounded-md border border-amber-300/70 bg-amber-50/60 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
                 {pdfResult.warning}
+              </div>
+            )}
+
+            {/* Extraction Diagnostics & Balance Reconciliation Strip */}
+            {extractionDiagnostics && (
+              <div className="rounded-md border border-border bg-secondary/20">
+                <div className="grid grid-cols-2 divide-x divide-y divide-border text-xs sm:grid-cols-3 lg:grid-cols-6 lg:divide-y-0">
+                  <div className="px-3 py-2">
+                    <div className="text-[11px] text-muted-foreground">Strategy</div>
+                    <div
+                      className="truncate font-medium text-foreground"
+                      title={extractionDiagnostics.strategyUsed}
+                    >
+                      {extractionDiagnostics.detectedBank} · {extractionDiagnostics.totalPages}p
+                    </div>
+                  </div>
+                  <div className="px-3 py-2">
+                    <div className="text-[11px] text-muted-foreground">Detected / Parsed</div>
+                    <div className="font-mono font-semibold tabular-nums text-foreground">
+                      {extractionDiagnostics.totalRowsDetected} / {previewRows.length}
+                    </div>
+                  </div>
+                  <div className="px-3 py-2">
+                    <div className="text-[11px] text-muted-foreground">Valid / Invalid</div>
+                    <div className="font-mono font-semibold tabular-nums text-foreground">
+                      <span className="text-emerald-600 dark:text-emerald-400">
+                        {previewRows.length - previewStats.invalid}
+                      </span>
+                      {' / '}
+                      <span
+                        className={
+                          previewStats.invalid > 0
+                            ? 'text-red-600 dark:text-red-400'
+                            : 'text-muted-foreground'
+                        }
+                      >
+                        {previewStats.invalid}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="px-3 py-2">
+                    <div className="text-[11px] text-muted-foreground">Skipped / Unrecognized</div>
+                    <div className="font-mono font-semibold tabular-nums text-foreground">
+                      <span className="text-muted-foreground">
+                        {extractionDiagnostics.skippedRows}
+                      </span>
+                      {' / '}
+                      <span
+                        className={
+                          extractionDiagnostics.unrecognizedRows.length > 0
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : 'text-muted-foreground'
+                        }
+                      >
+                        {extractionDiagnostics.unrecognizedRows.length}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="px-3 py-2 sm:col-span-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-muted-foreground">
+                        Balance Reconciliation
+                      </span>
+                      {liveReconciliation && liveReconciliation.status === 'matched' && (
+                        <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                          Matched
+                        </span>
+                      )}
+                      {liveReconciliation && liveReconciliation.status === 'mismatch' && (
+                        <span className="text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                          Diff {formatINR(Math.abs(liveReconciliation.discrepancy ?? 0))}
+                        </span>
+                      )}
+                      {(!liveReconciliation || liveReconciliation.status === 'unavailable') && (
+                        <span className="text-[11px] text-muted-foreground">No balance col</span>
+                      )}
+                    </div>
+                    {liveReconciliation &&
+                    liveReconciliation.openingBalance !== undefined &&
+                    liveReconciliation.closingBalance !== undefined ? (
+                      <div className="truncate font-mono text-[11px] tabular-nums text-foreground">
+                        Open {formatINR(liveReconciliation.openingBalance)} → Close{' '}
+                        {formatINR(liveReconciliation.closingBalance)}
+                      </div>
+                    ) : (
+                      <div className="text-[11px] text-muted-foreground">
+                        Opening &amp; closing balance not present in statement
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {(extractionDiagnostics.unrecognizedRows.length > 0 ||
+                  extractionDiagnostics.parsingErrors.length > 0) && (
+                  <div className="border-t border-border">
+                    <button
+                      type="button"
+                      onClick={() => setShowDiagnosticsDetails((v) => !v)}
+                      className="flex w-full items-center justify-between px-3 py-2 text-xs font-medium text-foreground hover:bg-secondary/40 cursor-pointer"
+                    >
+                      <span>
+                        Extraction Diagnostics Details · {extractionDiagnostics.unrecognizedRows.length}{' '}
+                        unrecognized row{extractionDiagnostics.unrecognizedRows.length === 1 ? '' : 's'}
+                        {extractionDiagnostics.parsingErrors.length > 0
+                          ? ` · ${extractionDiagnostics.parsingErrors.length} alert${
+                              extractionDiagnostics.parsingErrors.length === 1 ? '' : 's'
+                            }`
+                          : ''}
+                      </span>
+                      {showDiagnosticsDetails ? (
+                        <ChevronUp className="h-3.5 w-3.5 text-muted-foreground" />
+                      ) : (
+                        <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+                      )}
+                    </button>
+
+                    {showDiagnosticsDetails && (
+                      <div className="space-y-3 border-t border-border bg-background/60 p-3 text-xs">
+                        {extractionDiagnostics.parsingErrors.length > 0 && (
+                          <div className="space-y-1">
+                            <div className="font-medium text-muted-foreground">
+                              Validation &amp; Parser Notes
+                            </div>
+                            <ul className="list-disc space-y-0.5 pl-4 text-amber-800 dark:text-amber-300">
+                              {extractionDiagnostics.parsingErrors.map((err, idx) => (
+                                <li key={idx}>{err}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+
+                        {extractionDiagnostics.unrecognizedRows.length > 0 && (
+                          <div className="space-y-1.5">
+                            <div className="font-medium text-muted-foreground">
+                              Unrecognized Rows (never silently discarded — review or add inline)
+                            </div>
+                            <div className="max-h-44 divide-y divide-border overflow-auto rounded border border-border bg-card">
+                              {extractionDiagnostics.unrecognizedRows.map((u, idx) => (
+                                <div
+                                  key={`${u.rowIndex}-${idx}`}
+                                  className="flex items-start justify-between gap-3 px-3 py-2"
+                                >
+                                  <div className="min-w-0">
+                                    <div className="font-mono text-[11px] text-foreground break-all">
+                                      {u.pageNum ? `[Page ${u.pageNum} · Row ${u.rowIndex}] ` : `[Row ${u.rowIndex}] `}
+                                      {u.rawText}
+                                    </div>
+                                    <div className="text-[11px] text-amber-700 dark:text-amber-400">
+                                      {u.reason}
+                                    </div>
+                                  </div>
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    className="h-7 shrink-0 px-2 text-[11px]"
+                                    onClick={() => handlePromoteUnrecognizedRow(u)}
+                                  >
+                                    + Add to Fix
+                                  </Button>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 

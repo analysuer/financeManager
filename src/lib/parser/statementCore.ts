@@ -1,8 +1,46 @@
 import Papa from 'papaparse';
 import * as XLSX from 'xlsx';
-import type { BankCode, ParsedRowPreview } from '../../types/finance';
+import type {
+  BankCode,
+  ExtractionDiagnostics,
+  ParsedRowPreview,
+  UnrecognizedRow,
+} from '../../types/finance';
 import { computeDedupeHash, parseNarration } from './narrationParser';
+import {
+  computeBalanceReconciliation,
+  detectBankFromPdfLines,
+  detectChronologicalOrder,
+  detectPerPageColumnGeometry,
+  extractAmountMatchesFromText,
+  parsePdfStatementWithStrategies,
+  reconstructPdfPositionedLines,
+  type BankPdfStrategy,
+  type PdfColumnGeometry,
+  type PdfParseDetailedResult,
+  type PdfPositionedItem,
+  type PdfPositionedLine,
+  type RawPdfTextItem,
+} from './pdfStrategies';
 import { generateId } from '../utils';
+
+export {
+  computeBalanceReconciliation,
+  detectBankFromPdfLines,
+  detectChronologicalOrder,
+  detectPerPageColumnGeometry,
+  extractAmountMatchesFromText,
+  parsePdfStatementWithStrategies,
+  reconstructPdfPositionedLines,
+};
+export type {
+  BankPdfStrategy,
+  PdfColumnGeometry,
+  PdfParseDetailedResult,
+  PdfPositionedItem,
+  PdfPositionedLine,
+  RawPdfTextItem,
+};
 
 export interface RawTabularData {
   rawMatrix: string[][];
@@ -24,19 +62,6 @@ export interface ColumnMapping {
   balanceCol: number; // -1 if none
 }
 
-export interface PdfPositionedItem {
-  x: number;
-  width: number;
-  str: string;
-}
-
-export interface PdfPositionedLine {
-  y: number;
-  pageNum: number;
-  text: string;
-  items: PdfPositionedItem[];
-}
-
 export interface PdfExtractionResult {
   fileType: 'pdf';
   pageCount: number;
@@ -48,9 +73,12 @@ export interface PdfExtractionResult {
   detectedColumns?: {
     debitX?: number;
     creditX?: number;
+    amountX?: number;
     balanceX?: number;
   };
   openingBalance?: number;
+  closingBalance?: number;
+  diagnostics: ExtractionDiagnostics;
   warning?: string;
 }
 
@@ -530,30 +558,72 @@ function classifyDirectionFromTypeCell(rawType: string): 'debit' | 'credit' | nu
   return null;
 }
 
-export function buildPreviewRowsFromTabular(params: {
+export interface TabularExtractionResult {
+  rows: ParsedRowPreview[];
+  diagnostics: ExtractionDiagnostics;
+}
+
+export function buildPreviewRowsFromTabularWithDiagnostics(params: {
   rows: string[][];
   mapping: ColumnMapping;
   accountId: string;
   existingHashes: Set<string>;
-}): ParsedRowPreview[] {
-  const { rows, mapping, accountId, existingHashes } = params;
+  fileType?: 'csv' | 'xlsx' | 'xls';
+  bankPreset?: BankCode;
+}): TabularExtractionResult {
+  const {
+    rows,
+    mapping,
+    accountId,
+    existingHashes,
+    fileType = 'csv',
+    bankPreset = 'GENERIC',
+  } = params;
   const occurrenceCounts = new Map<string, number>();
   const previews: ParsedRowPreview[] = [];
+  const unrecognizedRows: UnrecognizedRow[] = [];
+  const parsingErrors: string[] = [];
+  let skippedRows = 0;
+  let printedOpeningBalance: number | undefined;
+  let printedClosingBalance: number | undefined;
 
-  for (const row of rows) {
-    if (isNoiseOrSeparatorRow(row)) continue;
+  for (let rowIdx = 0; rowIdx < rows.length; rowIdx++) {
+    const row = rows[rowIdx];
+    const joinedRow = row.map((c) => String(c ?? '').trim()).filter(Boolean).join(' | ');
+    if (isNoiseOrSeparatorRow(row)) {
+      // Still capture opening/closing balance if present on a summary row
+      if (/(opening\s*bal|brought\s*forward|b\/f)/i.test(joinedRow)) {
+        const amts = extractAmountMatchesFromText(joinedRow);
+        if (amts.length > 0 && printedOpeningBalance === undefined) {
+          printedOpeningBalance = amts[amts.length - 1].val;
+        }
+      } else if (/(closing\s*bal|carried\s*forward|c\/f)/i.test(joinedRow)) {
+        const amts = extractAmountMatchesFromText(joinedRow);
+        if (amts.length > 0) {
+          printedClosingBalance = amts[amts.length - 1].val;
+        }
+      }
+      skippedRows++;
+      continue;
+    }
 
     const rawDate = mapping.dateCol >= 0 ? String(row[mapping.dateCol] ?? '').trim() : '';
     const rawNarr = mapping.narrationCol >= 0 ? String(row[mapping.narrationCol] ?? '').trim() : '';
     const rawRef = mapping.refCol >= 0 ? String(row[mapping.refCol] ?? '').trim() : '';
     const rawBal = mapping.balanceCol >= 0 ? String(row[mapping.balanceCol] ?? '').trim() : '';
 
-    // Stop or skip HDFC/SBI trailing summary blocks embedded after transactions
+    // Skip HDFC/SBI trailing summary blocks embedded after transactions (capturing opening/closing balances)
     if (
       /^(statement\s*summary|opening\s*balance|closing\s*balance|total\s*debit|total\s*credit|dr\s*count|cr\s*count)/i.test(
         rawDate || rawNarr
       )
     ) {
+      if (/opening\s*balance/i.test(rawDate || rawNarr) && rawBal && printedOpeningBalance === undefined) {
+        printedOpeningBalance = parseSignedAmount(rawBal);
+      } else if (/closing\s*balance/i.test(rawDate || rawNarr) && rawBal) {
+        printedClosingBalance = parseSignedAmount(rawBal);
+      }
+      skippedRows++;
       continue;
     }
 
@@ -581,21 +651,28 @@ export function buildPreviewRowsFromTabular(params: {
       }
     }
 
-    // Skip blank metadata/continuation rows that have neither a date nor any monetary value
+    // Summary rows with no date that mention totals/balances
+    if (!parsedDate && /\b(total|summary|balance|opening|closing)\b/i.test(rawNarr || joinedRow)) {
+      skippedRows++;
+      continue;
+    }
+
+    // Do NOT silently discard non-empty unrecognized rows!
     if (!parsedDate && debit === 0 && credit === 0) {
+      if (joinedRow.length > 0) {
+        unrecognizedRows.push({
+          rowIndex: rowIdx + 1,
+          rawText: joinedRow,
+          reason: 'Neither a valid date nor a non-zero transaction amount was found in mapped columns',
+        });
+      } else {
+        skippedRows++;
+      }
       continue;
     }
 
-    // Ignore summary rows that have no date and mention totals
-    if (!parsedDate && /\b(total|summary|balance|opening|closing)\b/i.test(rawNarr)) {
-      continue;
-    }
-
-    const originalNarration =
-      [rawNarr, rawRef && !rawNarr.includes(rawRef) ? rawRef : '']
-        .filter(Boolean)
-        .join(' ')
-        .trim() || 'Bank Transaction';
+    // Preserve original transaction narration verbatim as extracted from the statement
+    const originalNarration = rawNarr || rawRef || 'Bank Transaction';
 
     const parsed = parseNarration(originalNarration);
     const refNo = rawRef && !/^0+$/.test(rawRef) ? rawRef : parsed.referenceNo;
@@ -603,6 +680,9 @@ export function buildPreviewRowsFromTabular(params: {
 
     const validationErrors: string[] = [];
     if (!parsedDate) validationErrors.push('Invalid or missing date');
+    if (!Number.isFinite(debit) || !Number.isFinite(credit) || debit < 0 || credit < 0) {
+      validationErrors.push('Invalid transaction amount');
+    }
     if (debit === 0 && credit === 0) validationErrors.push('Amount is zero');
     if (debit > 0 && credit > 0) validationErrors.push('Both debit and credit populated');
 
@@ -642,401 +722,92 @@ export function buildPreviewRowsFromTabular(params: {
       selected: !isDuplicate && validationErrors.length === 0,
       validationErrors,
       categoryConfidence: 'uncategorized',
+      rawRowText: joinedRow,
     });
   }
 
-  return previews;
-}
+  const validCount = previews.filter((r) => r.validationErrors.length === 0).length;
+  const invalidCount = previews.length - validCount;
+  const duplicateCount = previews.filter((r) => r.isDuplicate).length;
+  const balanceReconciliation = computeBalanceReconciliation({
+    rows: previews,
+    printedOpeningBalance,
+    printedClosingBalance,
+  });
 
-const DATE_PREFIX_REGEX =
-  /^(\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}|\d{1,2}[\s-/][A-Za-z]{3,9}[\s-/]\d{2,4}|\d{4}[-/.]\d{1,2}[-/.]\d{1,2})\b/;
-
-const AMOUNT_TOKEN_GLOBAL =
-  /(?:^|[\s₹])((?:\d{1,3}(?:,\d{2,3})+|\d+)\.\d{2}(?:\s*(?:CR|DR))?)(?=$|\s|[,;])/gi;
-
-function extractAmountMatchesFromText(text: string): Array<{
-  raw: string;
-  val: number;
-  index: number;
-  isCr: boolean;
-  isDr: boolean;
-}> {
-  const results: Array<{
-    raw: string;
-    val: number;
-    index: number;
-    isCr: boolean;
-    isDr: boolean;
-  }> = [];
-
-  // Create fresh RegExp instance every call so global lastIndex NEVER leaks across calls
-  const regex = new RegExp(AMOUNT_TOKEN_GLOBAL.source, 'gi');
-  let m: RegExpExecArray | null;
-  while ((m = regex.exec(text)) !== null) {
-    const token = m[1].trim();
-    const val = parseAmountValue(token);
-    results.push({
-      raw: token,
-      val,
-      index: m.index + (m[0].length - m[1].length),
-      isCr: /CR$/i.test(token),
-      isDr: /DR$/i.test(token),
-    });
+  if (previews.length === 0) {
+    parsingErrors.push('No transaction rows matched the selected column mapping.');
   }
-  return results;
-}
-
-function detectOpeningBalanceFromLines(lines: string[]): number | undefined {
-  for (const line of lines.slice(0, 40)) {
-    if (/(opening\s*balance|balance\s*b\/f|brought\s*forward)/i.test(line)) {
-      const amounts = extractAmountMatchesFromText(line);
-      if (amounts.length > 0) {
-        return amounts[amounts.length - 1].val;
-      }
-    }
+  if (invalidCount > 0) {
+    parsingErrors.push(`${invalidCount} row${invalidCount === 1 ? '' : 's'} failed validation.`);
   }
-  return undefined;
-}
-
-function detectPdfColumnGeometry(lines: PdfPositionedLine[]): {
-  debitX?: number;
-  creditX?: number;
-  balanceX?: number;
-} {
-  for (const line of lines.slice(0, 50)) {
-    const lower = line.text.toLowerCase();
-    const hasDebitWord = /(withdrawal|debit|\bdr\b)/.test(lower);
-    const hasCreditWord = /(deposit|credit|\bcr\b)/.test(lower);
-    if (!hasDebitWord || !hasCreditWord) continue;
-
-    let debitX: number | undefined;
-    let creditX: number | undefined;
-    let balanceX: number | undefined;
-
-    for (const item of line.items) {
-      const t = item.str.toLowerCase().trim();
-      if (!t || isCombinedTypeHeader(t)) continue;
-      const center = item.x + item.width / 2;
-      if (debitX === undefined && /(withdrawal|debit|^dr\.?$)/.test(t)) {
-        debitX = center;
-      } else if (creditX === undefined && /(deposit|credit|^cr\.?$)/.test(t)) {
-        creditX = center;
-      } else if (balanceX === undefined && /(balance|bal\.?$)/.test(t)) {
-        balanceX = center;
-      }
-    }
-
-    if (debitX !== undefined && creditX !== undefined) {
-      return { debitX, creditX, balanceX };
-    }
+  if (unrecognizedRows.length > 0) {
+    parsingErrors.push(
+      `${unrecognizedRows.length} unrecognized row${unrecognizedRows.length === 1 ? '' : 's'} could not be parsed.`
+    );
   }
-  return {};
-}
-
-function inferDirectionFromNarration(text: string): 'debit' | 'credit' {
-  const u = text.toUpperCase();
-  if (
-    /\b(BY\s+TRANSFER|NEFT\s+CR|IMPS\s+CR|UPI\/CR|UPI-CR|CREDIT|SALARY|REFUND|INT\.PD|INTEREST\s+PAID|DIVIDEND|DEPOSIT|CASHBACK|REVERSAL)\b/.test(
-      u
-    )
-  ) {
-    return 'credit';
+  if (balanceReconciliation.status === 'mismatch' && balanceReconciliation.discrepancy !== undefined) {
+    parsingErrors.push(
+      `Balance reconciliation mismatch of ₹${Math.abs(balanceReconciliation.discrepancy).toFixed(2)}.`
+    );
   }
-  return 'debit';
+
+  const diagnostics: ExtractionDiagnostics = {
+    fileType,
+    detectedBank: bankPreset,
+    strategyUsed: `${fileType.toUpperCase()} Column Mapping (${
+      mapping.amountCol >= 0 ? 'Combined Amount' : 'Separate Debit/Credit'
+    })`,
+    totalPages: 1,
+    totalRowsDetected: previews.length + unrecognizedRows.length,
+    successfullyParsed: previews.length,
+    validCount,
+    invalidCount,
+    skippedRows,
+    duplicateCount,
+    parsingErrors,
+    unrecognizedRows,
+    balanceReconciliation,
+  };
+
+  return { rows: previews, diagnostics };
 }
 
-interface GroupedPdfRecord {
-  dateStr: string;
-  parsedDate: string;
-  firstLineRest: string;
-  continuationText: string[];
-  amountTokens: Array<{
-    raw: string;
-    val: number;
-    xCenter?: number;
-    isCr: boolean;
-    isDr: boolean;
-  }>;
-  hasExplicitAmountsOnFirstLine: boolean;
-}
-
-function isPdfHeaderOrFooterLine(line: string): boolean {
-  return /^(page\s+\d+|statement\s+of\s+account|account\s+(number|no|holder|statement)|branch\s*:|ifsc\s*:|micr\s*:|opening\s+balance|closing\s+balance|statement\s+summary|date\s+narration|txn\s+date|tran\s+date|transaction\s+date|generated\s+on|this\s+is\s+a\s+computer|end\s+of\s+statement|\*{4,}|-{4,}|={4,})/i.test(
-    line.trim()
-  );
+export function buildPreviewRowsFromTabular(params: {
+  rows: string[][];
+  mapping: ColumnMapping;
+  accountId: string;
+  existingHashes: Set<string>;
+}): ParsedRowPreview[] {
+  return buildPreviewRowsFromTabularWithDiagnostics(params).rows;
 }
 
 /**
- * Parses PDF lines with X-coordinate column geometry, opening/running balance verification,
- * and safe multi-line narration stitching.
+ * Parses PDF lines using bank-specific strategies + generic fallback, per-page X-coordinate
+ * column geometry, reverse-chronological detection, multi-line narration stitching,
+ * unrecognized row capture, and full balance reconciliation diagnostics.
  */
 export function parsePdfPositionedLines(
   lines: PdfPositionedLine[],
   accountId: string,
-  existingHashes: Set<string>
-): {
-  rows: ParsedRowPreview[];
-  detectedColumns: { debitX?: number; creditX?: number; balanceX?: number };
-  openingBalance?: number;
-} {
-  const rawTexts = lines.map((l) => l.text);
-  const openingBalance = detectOpeningBalanceFromLines(rawTexts);
-  const detectedColumns = detectPdfColumnGeometry(lines);
-
-  const grouped: GroupedPdfRecord[] = [];
-
-  for (const line of lines) {
-    const clean = line.text.replace(/\s+/g, ' ').trim();
-    if (!clean || isPdfHeaderOrFooterLine(clean)) continue;
-
-    const dateMatch = clean.match(DATE_PREFIX_REGEX);
-    if (dateMatch) {
-      const parsedDate = parseFlexibleDate(dateMatch[1]);
-      if (parsedDate) {
-        const rest = clean.slice(dateMatch[0].length).trim();
-
-        // Extract positioned amount tokens directly from PDF items if available
-        const positionedAmounts: GroupedPdfRecord['amountTokens'] = [];
-        for (const item of line.items) {
-          const matches = extractAmountMatchesFromText(item.str);
-          for (const m of matches) {
-            positionedAmounts.push({
-              raw: m.raw,
-              val: m.val,
-              xCenter: item.x + item.width / 2,
-              isCr: m.isCr,
-              isDr: m.isDr,
-            });
-          }
-        }
-
-        // Fallback to full line text regex if tokens were split across PDF text chunks
-        const finalAmounts =
-          positionedAmounts.length > 0
-            ? positionedAmounts
-            : extractAmountMatchesFromText(rest).map((m) => ({
-                raw: m.raw,
-                val: m.val,
-                isCr: m.isCr,
-                isDr: m.isDr,
-              }));
-
-        grouped.push({
-          dateStr: dateMatch[1],
-          parsedDate,
-          firstLineRest: rest,
-          continuationText: [],
-          amountTokens: finalAmounts,
-          hasExplicitAmountsOnFirstLine: finalAmounts.length > 0,
-        });
-        continue;
-      }
-    }
-
-    // Continuation line of a wrapped multi-line transaction
-    if (grouped.length > 0 && clean.length <= 180) {
-      const current = grouped[grouped.length - 1];
-      const lineAmounts = extractAmountMatchesFromText(clean);
-
-      if (!current.hasExplicitAmountsOnFirstLine && lineAmounts.length > 0) {
-        // Amounts appeared on the second line of this transaction
-        for (const item of line.items) {
-          const ms = extractAmountMatchesFromText(item.str);
-          for (const m of ms) {
-            current.amountTokens.push({
-              raw: m.raw,
-              val: m.val,
-              xCenter: item.x + item.width / 2,
-              isCr: m.isCr,
-              isDr: m.isDr,
-            });
-          }
-        }
-        if (current.amountTokens.length === 0) {
-          current.amountTokens.push(
-            ...lineAmounts.map((m) => ({
-              raw: m.raw,
-              val: m.val,
-              isCr: m.isCr,
-              isDr: m.isDr,
-            }))
-          );
-        }
-        current.hasExplicitAmountsOnFirstLine = true;
-        // Keep text before first amount on this continuation line
-        const narrPart = clean.slice(0, lineAmounts[0].index).trim();
-        if (narrPart) current.continuationText.push(narrPart);
-      } else if (lineAmounts.length === 0) {
-        // Pure wrapped narration text (e.g., UPI handle or remarks on line 2)
-        current.continuationText.push(clean);
-      }
-    }
-  }
-
-  const occurrenceCounts = new Map<string, number>();
-  const previews: ParsedRowPreview[] = [];
-  let prevBalance: number | undefined = openingBalance;
-
-  for (const rec of grouped) {
-    if (rec.amountTokens.length === 0) continue;
-
-    let debit = 0;
-    let credit = 0;
-    let balance: number | undefined;
-
-    // Extract clean narration from firstLineRest (stripping trailing amount tokens & optional value date)
-    const firstLineMatches = extractAmountMatchesFromText(rec.firstLineRest);
-    const firstNarrPart =
-      firstLineMatches.length > 0
-        ? rec.firstLineRest.slice(0, firstLineMatches[0].index).trim()
-        : rec.firstLineRest;
-
-    const cleanFirstNarr = firstNarrPart
-      .replace(DATE_PREFIX_REGEX, '') // strip optional second Value Date column
-      .trim();
-
-    const originalNarration = [cleanFirstNarr, ...rec.continuationText]
-      .filter(Boolean)
-      .join(' ')
-      .replace(/\s+/g, ' ')
-      .trim() || 'Bank Transaction';
-
-    // Determine Debit / Credit / Balance cleanly:
-    // Case A: 3+ amount tokens on one row (e.g., Debit = 0.00, Credit = 5000.00, Balance = 145000.00)
-    if (rec.amountTokens.length >= 3) {
-      balance = rec.amountTokens[rec.amountTokens.length - 1].val;
-      const candCredit = rec.amountTokens[rec.amountTokens.length - 2].val;
-      const candDebit = rec.amountTokens[rec.amountTokens.length - 3].val;
-      if (candDebit > 0 && candCredit === 0) {
-        debit = candDebit;
-      } else if (candCredit > 0 && candDebit === 0) {
-        credit = candCredit;
-      } else {
-        debit = candDebit;
-        credit = candCredit;
-      }
-      prevBalance = balance;
-    } else if (rec.amountTokens.length === 2) {
-      // Standard Indian bank PDF row: [Transaction Amount, Closing Balance]
-      const txTok = rec.amountTokens[0];
-      const balTok = rec.amountTokens[1];
-      balance = balTok.val;
-      const amt = txTok.val;
-
-      if (txTok.isCr) {
-        credit = amt;
-      } else if (txTok.isDr) {
-        debit = amt;
-      } else if (prevBalance !== undefined) {
-        // 1st priority: exact mathematical running-balance check!
-        if (Math.abs(prevBalance + amt - balance) <= 0.05) {
-          credit = amt;
-        } else if (Math.abs(prevBalance - amt - balance) <= 0.05) {
-          debit = amt;
-        } else if (
-          txTok.xCenter !== undefined &&
-          detectedColumns.debitX !== undefined &&
-          detectedColumns.creditX !== undefined
-        ) {
-          // 2nd priority: PDF column X-coordinate geometry!
-          const distDebit = Math.abs(txTok.xCenter - detectedColumns.debitX);
-          const distCredit = Math.abs(txTok.xCenter - detectedColumns.creditX);
-          if (distCredit < distDebit) credit = amt;
-          else debit = amt;
-        } else {
-          const dir = inferDirectionFromNarration(originalNarration);
-          if (dir === 'credit') credit = amt;
-          else debit = amt;
-        }
-      } else if (
-        txTok.xCenter !== undefined &&
-        detectedColumns.debitX !== undefined &&
-        detectedColumns.creditX !== undefined
-      ) {
-        // Row #1 when no opening balance printed: use exact PDF X-coordinate column geometry!
-        const distDebit = Math.abs(txTok.xCenter - detectedColumns.debitX);
-        const distCredit = Math.abs(txTok.xCenter - detectedColumns.creditX);
-        if (distCredit < distDebit) credit = amt;
-        else debit = amt;
-      } else {
-        const dir = inferDirectionFromNarration(originalNarration);
-        if (dir === 'credit') credit = amt;
-        else debit = amt;
-      }
-      prevBalance = balance;
-    } else {
-      // Single amount token on row (no balance column)
-      const txTok = rec.amountTokens[0];
-      const amt = txTok.val;
-      if (txTok.isCr) credit = amt;
-      else if (txTok.isDr) debit = amt;
-      else if (
-        txTok.xCenter !== undefined &&
-        detectedColumns.debitX !== undefined &&
-        detectedColumns.creditX !== undefined
-      ) {
-        const distDebit = Math.abs(txTok.xCenter - detectedColumns.debitX);
-        const distCredit = Math.abs(txTok.xCenter - detectedColumns.creditX);
-        if (distCredit < distDebit) credit = amt;
-        else debit = amt;
-      } else {
-        const dir = inferDirectionFromNarration(originalNarration);
-        if (dir === 'credit') credit = amt;
-        else debit = amt;
-      }
-    }
-
-    const parsed = parseNarration(originalNarration);
-    const validationErrors: string[] = [];
-    if (debit === 0 && credit === 0) validationErrors.push('Could not extract transaction amount');
-    if (debit > 0 && credit > 0) validationErrors.push('Both debit and credit populated');
-
-    const baseSig = `${rec.parsedDate}|${debit.toFixed(2)}|${credit.toFixed(2)}|${
-      parsed.referenceNo || originalNarration.toLowerCase()
-    }|${balance !== undefined ? balance.toFixed(2) : ''}`;
-    const occ = (occurrenceCounts.get(baseSig) || 0) + 1;
-    occurrenceCounts.set(baseSig, occ);
-
-    const dedupeHash = computeDedupeHash({
-      accountId,
-      date: rec.parsedDate,
-      debit,
-      credit,
-      originalNarration,
-      referenceNo: parsed.referenceNo,
-      balance,
-      occurrenceIndex: occ,
-    });
-
-    const isDuplicate = existingHashes.has(dedupeHash);
-
-    previews.push({
-      tempId: generateId('pdfrow'),
-      date: rec.parsedDate,
-      originalNarration,
-      description: parsed.description,
-      beneficiary: parsed.beneficiary,
-      upiId: parsed.upiId,
-      referenceNo: parsed.referenceNo,
-      debit,
-      credit,
-      balance,
-      transactionType: parsed.transactionType,
-      dedupeHash,
-      isDuplicate,
-      selected: !isDuplicate && validationErrors.length === 0,
-      validationErrors,
-      categoryConfidence: 'uncategorized',
-    });
-  }
-
-  return { rows: previews, detectedColumns, openingBalance };
+  existingHashes: Set<string>,
+  bankHint?: BankCode,
+  pageCount?: number
+): PdfParseDetailedResult {
+  return parsePdfStatementWithStrategies({
+    lines,
+    accountId,
+    existingHashes,
+    bankHint,
+    pageCount,
+  });
 }
 
 export function parseLinesToPreviewRows(
   lines: string[],
   accountId: string,
-  existingHashes: Set<string>
+  existingHashes: Set<string>,
+  bankHint?: BankCode
 ): ParsedRowPreview[] {
   const positioned: PdfPositionedLine[] = lines.map((text, idx) => ({
     y: 1000 - idx * 12,
@@ -1044,7 +815,7 @@ export function parseLinesToPreviewRows(
     text,
     items: [],
   }));
-  return parsePdfPositionedLines(positioned, accountId, existingHashes).rows;
+  return parsePdfPositionedLines(positioned, accountId, existingHashes, bankHint, 1).rows;
 }
 
 /**
@@ -1062,6 +833,9 @@ export function recomputePreviewDuplicates(
     const errors: string[] = [];
     const validDate = parseFlexibleDate(row.date);
     if (!validDate) errors.push('Invalid date (YYYY-MM-DD)');
+    if (!Number.isFinite(row.debit) || !Number.isFinite(row.credit) || row.debit < 0 || row.credit < 0) {
+      errors.push('Invalid transaction amount');
+    }
     if (row.debit === 0 && row.credit === 0) errors.push('Amount is zero');
     if (row.debit > 0 && row.credit > 0) errors.push('Both debit and credit populated');
 

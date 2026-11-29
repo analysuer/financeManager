@@ -204,6 +204,45 @@ export interface ParsedRowPreview {
   categoryConfidence: CategoryConfidence;
   confidenceScore?: number;
   matchReason?: string;
+  pageNum?: number;
+  rawRowText?: string;
+}
+
+export interface UnrecognizedRow {
+  pageNum?: number;
+  rowIndex: number;
+  rawText: string;
+  reason: string;
+}
+
+export interface BalanceReconciliation {
+  status: 'matched' | 'mismatch' | 'unavailable';
+  openingBalance?: number;
+  closingBalance?: number;
+  expectedClosingBalance?: number;
+  openingBalanceSource?: 'printed' | 'inferred';
+  closingBalanceSource?: 'printed' | 'last_row';
+  totalDebits: number;
+  totalCredits: number;
+  discrepancy?: number;
+  rowLevelMismatches: number;
+  chronologicalOrder: 'ascending' | 'descending' | 'unknown';
+}
+
+export interface ExtractionDiagnostics {
+  fileType: 'pdf' | 'csv' | 'xlsx' | 'xls';
+  detectedBank: BankCode;
+  strategyUsed: string;
+  totalPages: number;
+  totalRowsDetected: number;
+  successfullyParsed: number;
+  validCount: number;
+  invalidCount: number;
+  skippedRows: number;
+  duplicateCount: number;
+  parsingErrors: string[];
+  unrecognizedRows: UnrecognizedRow[];
+  balanceReconciliation: BalanceReconciliation;
 }
 
 export interface BankLensBackup {
