@@ -1,11 +1,15 @@
 import type {
   BalanceReconciliation,
   ExtractionDiagnostics,
+  ExtractionFieldConfidence,
+  FieldConfidenceLevel,
   ParsedRowPreview,
   ParsedRowRole,
   PdfColumnPositions,
   PdfColumnRange,
+  PdfFieldBoundingBox,
   PdfParserConfig,
+  PdfRowFieldBoxes,
   PdfVisualColumnCluster,
   RowReconciliationResult,
   UnrecognizedRow,
@@ -503,17 +507,93 @@ export function reconcilePreviewRows(params: {
 
   const enrichedRows = rows.map((row, idx) => {
     const rec = rowReconciliations.get(idx) ?? { status: 'unavailable' as const };
-    // Adjust extractionConfidence downward on mismatch for honest diagnostics
+    const nonTx = isNonTransactionRole(row.rowRole);
+
+    const existingFc: ExtractionFieldConfidence = row.fieldConfidence
+      ? {
+          ...row.fieldConfidence,
+          reasons: { ...(row.fieldConfidence.reasons || {}) },
+        }
+      : {
+          date: row.date ? 'high' : 'low',
+          description:
+            row.originalNarration && row.originalNarration !== 'Bank Transaction' ? 'high' : 'low',
+          debit: row.debit > 0 || row.credit > 0 ? 'high' : 'low',
+          credit: row.debit > 0 || row.credit > 0 ? 'high' : 'low',
+          balance: row.balance !== undefined ? 'medium' : 'missing',
+          reasons: {},
+        };
+
+    // Adjust extractionConfidence & per-field balance confidence honestly
     let nextConf = row.extractionConfidence;
-    if (rec.status === 'mismatch' && nextConf !== undefined) {
-      nextConf = Math.min(nextConf, 45);
-    } else if (rec.status === 'matched' && nextConf !== undefined && !row.isUncertainOcr) {
-      nextConf = Math.max(nextConf, 92);
+    let nextNeedsReview = row.needsManualReview ?? false;
+    let nextReviewReason = row.reviewReason;
+    let nextSelected = row.selected;
+
+    if (!nonTx && rec.status === 'mismatch') {
+      if (nextConf !== undefined) nextConf = Math.min(nextConf, 45);
+      existingFc.balance = 'low';
+      const mismatchReason = `Balance mismatch: expected ₹${(rec.expectedBalance ?? 0).toFixed(2)}, found ₹${(rec.actualBalance ?? 0).toFixed(2)} (Δ ₹${Math.abs(rec.delta ?? 0).toFixed(2)})${rec.swapFixesBalance ? ' — flipping Dr/Cr fixes this' : ''}`;
+      existingFc.reasons = {
+        ...existingFc.reasons,
+        balance: mismatchReason,
+      };
+      nextNeedsReview = true;
+      nextReviewReason =
+        nextReviewReason && !nextReviewReason.startsWith('Balance mismatch:')
+          ? nextReviewReason
+          : mismatchReason;
+      // Never auto-select balance-mismatched rows unless the user explicitly confirmed them
+      if (!row.userConfirmed) {
+        nextSelected = false;
+      }
+    } else if (rec.status === 'matched') {
+      if (nextConf !== undefined && !row.isUncertainOcr) {
+        nextConf = Math.max(nextConf, 92);
+      }
+      existingFc.balance = 'high';
+      existingFc.reasons = {
+        ...existingFc.reasons,
+        balance: 'Verified by Previous Balance + Credit - Debit = Current Balance',
+      };
+      // If debit/credit was previously low/medium only because of ambiguity, math confirmation upgrades it
+      if (existingFc.debit === 'medium') existingFc.debit = 'high';
+      if (existingFc.credit === 'medium') existingFc.credit = 'high';
+
+      if (nextReviewReason && nextReviewReason.startsWith('Balance mismatch:')) {
+        const hasOtherLowField =
+          existingFc.date === 'low' ||
+          existingFc.debit === 'low' ||
+          existingFc.credit === 'low';
+        if (!hasOtherLowField && !row.isUncertainOcr) {
+          nextNeedsReview = false;
+          nextReviewReason = undefined;
+        }
+      }
+    } else if (rec.status === 'opening_anchor') {
+      existingFc.balance = 'high';
+      existingFc.reasons = {
+        ...existingFc.reasons,
+        balance: 'Opening balance anchor for reconciliation',
+      };
+    } else {
+      existingFc.balance = row.balance !== undefined ? 'medium' : 'missing';
+      if (row.balance === undefined) {
+        existingFc.reasons = {
+          ...existingFc.reasons,
+          balance: 'Running balance not present on this row',
+        };
+      }
     }
+
     return {
       ...row,
       reconciliation: rec,
       extractionConfidence: nextConf,
+      fieldConfidence: existingFc,
+      needsManualReview: nextNeedsReview,
+      reviewReason: nextReviewReason,
+      selected: nextSelected,
     };
   });
 
@@ -654,9 +734,15 @@ function itemMatchesRange(item: PdfPositionedItem, range?: PdfColumnRange): bool
   );
 }
 
-function extractTextInRange(items: PdfPositionedItem[], range?: PdfColumnRange): {
+function extractTextInRange(
+  items: PdfPositionedItem[],
+  range?: PdfColumnRange,
+  pageNum = 1,
+  lineY = 0
+): {
   text: string;
   xCenter?: number;
+  box?: PdfFieldBoundingBox;
 } {
   if (!range || items.length === 0) return { text: '' };
   const matched = items.filter((it) => itemMatchesRange(it, range));
@@ -670,7 +756,23 @@ function extractTextInRange(items: PdfPositionedItem[], range?: PdfColumnRange):
   const avgX = Math.round(
     matched.reduce((sum, m) => sum + m.x + m.width / 2, 0) / matched.length
   );
-  return { text, xCenter: avgX };
+  const minX = Math.min(...matched.map((m) => m.x));
+  const maxX = Math.max(...matched.map((m) => m.x + Math.max(6, m.width)));
+  const maxH = Math.max(...matched.map((m) => m.height || 10));
+  return {
+    text,
+    xCenter: avgX,
+    box: text
+      ? {
+          pageNum,
+          x: round2(minX),
+          y: round2(lineY),
+          width: round2(Math.max(8, maxX - minX)),
+          height: round2(maxH),
+          text,
+        }
+      : undefined,
+  };
 }
 
 function classifyDrCrText(raw: string): 'debit' | 'credit' | null {
@@ -746,6 +848,8 @@ export function parsePdfWithManualConfig(params: {
     balanceText: string;
     rawLines: string[];
     colPos: PdfColumnPositions;
+    fieldBoxes: PdfRowFieldBoxes;
+    amountBox?: PdfFieldBoundingBox;
     rowRole: ParsedRowRole;
     needsManualReview: boolean;
     reviewReason?: string;
@@ -769,14 +873,14 @@ export function parsePdfWithManualConfig(params: {
     }
 
     const items = line.items || [];
-    const dateCell = extractTextInRange(items, cols.date);
-    const descCell = extractTextInRange(items, cols.description);
-    const refCell = extractTextInRange(items, cols.reference);
-    const debitCell = extractTextInRange(items, cols.debit);
-    const creditCell = extractTextInRange(items, cols.credit);
-    const amountCell = extractTextInRange(items, cols.amount);
-    const drCrCell = extractTextInRange(items, cols.drCr);
-    const balanceCell = extractTextInRange(items, cols.balance);
+    const dateCell = extractTextInRange(items, cols.date, line.pageNum, line.y);
+    const descCell = extractTextInRange(items, cols.description, line.pageNum, line.y);
+    const refCell = extractTextInRange(items, cols.reference, line.pageNum, line.y);
+    const debitCell = extractTextInRange(items, cols.debit, line.pageNum, line.y);
+    const creditCell = extractTextInRange(items, cols.credit, line.pageNum, line.y);
+    const amountCell = extractTextInRange(items, cols.amount, line.pageNum, line.y);
+    const drCrCell = extractTextInRange(items, cols.drCr, line.pageNum, line.y);
+    const balanceCell = extractTextInRange(items, cols.balance, line.pageNum, line.y);
 
     // Skip repeated table header row (contains column header text in mapped columns and no valid date)
     const parsedDate = parseManualDateToken(dateCell.text);
@@ -841,6 +945,15 @@ export function parsePdfWithManualConfig(params: {
           amountX: amountCell.xCenter,
           balanceX: balanceCell.xCenter,
         },
+        fieldBoxes: {
+          date: dateCell.box,
+          narration: descCell.box ? [descCell.box] : [],
+          reference: refCell.box && !/^[-–—]+$/.test(refCell.text) ? refCell.box : undefined,
+          debit: debitCell.box,
+          credit: creditCell.box,
+          balance: balanceCell.box,
+        },
+        amountBox: amountCell.box,
         rowRole: markerCheck.role,
         needsManualReview: markerCheck.isUncertain,
         reviewReason: markerCheck.reason,
@@ -863,31 +976,51 @@ export function parsePdfWithManualConfig(params: {
         parseCellAmount(current.amountText).hasNumber;
 
       if (!hasNumericValues && (descCell.text || refCell.text)) {
-        if (descCell.text) current.descParts.push(descCell.text);
-        if (refCell.text && !/^[-–—]+$/.test(refCell.text)) current.refParts.push(refCell.text);
+        if (descCell.text) {
+          current.descParts.push(descCell.text);
+          if (descCell.box) {
+            current.fieldBoxes.narration = [...(current.fieldBoxes.narration || []), descCell.box];
+          }
+        }
+        if (refCell.text && !/^[-–—]+$/.test(refCell.text)) {
+          current.refParts.push(refCell.text);
+          if (!current.fieldBoxes.reference && refCell.box) current.fieldBoxes.reference = refCell.box;
+        }
         current.rawLines.push(clean);
         continue;
       }
 
       if (!currentHasAmount && hasNumericValues) {
-        if (descCell.text) current.descParts.push(descCell.text);
-        if (refCell.text && !/^[-–—]+$/.test(refCell.text)) current.refParts.push(refCell.text);
+        if (descCell.text) {
+          current.descParts.push(descCell.text);
+          if (descCell.box) {
+            current.fieldBoxes.narration = [...(current.fieldBoxes.narration || []), descCell.box];
+          }
+        }
+        if (refCell.text && !/^[-–—]+$/.test(refCell.text)) {
+          current.refParts.push(refCell.text);
+          if (!current.fieldBoxes.reference && refCell.box) current.fieldBoxes.reference = refCell.box;
+        }
         if (debitCell.text && !current.debitText) {
           current.debitText = debitCell.text;
           current.colPos.debitX = debitCell.xCenter;
+          current.fieldBoxes.debit = debitCell.box;
         }
         if (creditCell.text && !current.creditText) {
           current.creditText = creditCell.text;
           current.colPos.creditX = creditCell.xCenter;
+          current.fieldBoxes.credit = creditCell.box;
         }
         if (amountCell.text && !current.amountText) {
           current.amountText = amountCell.text;
           current.colPos.amountX = amountCell.xCenter;
+          current.amountBox = amountCell.box;
         }
         if (drCrCell.text && !current.drCrText) current.drCrText = drCrCell.text;
         if (balanceCell.text && !current.balanceText) {
           current.balanceText = balanceCell.text;
           current.colPos.balanceX = balanceCell.xCenter;
+          current.fieldBoxes.balance = balanceCell.box;
         }
         current.rawLines.push(clean);
         continue;
@@ -941,6 +1074,14 @@ export function parsePdfWithManualConfig(params: {
     let debit = 0;
     let credit = 0;
 
+    let debitConf: FieldConfidenceLevel = 'high';
+    let creditConf: FieldConfidenceLevel = 'high';
+    const fcReasons: ExtractionFieldConfidence['reasons'] = {};
+    const finalFieldBoxes: PdfRowFieldBoxes = {
+      ...rec.fieldBoxes,
+      narration: rec.fieldBoxes.narration?.length ? rec.fieldBoxes.narration : undefined,
+    };
+
     if (isNonTransactionRole(rowRole)) {
       // Never treat Opening/Closing/Carried-Forward Balance as income or expense!
       if (balance === undefined) {
@@ -960,35 +1101,90 @@ export function parsePdfWithManualConfig(params: {
       if (rowRole === 'closing_balance' && balance !== undefined) {
         printedClosingBalance = balance;
       }
+      debitConf = 'high';
+      creditConf = 'high';
     } else if (cols.debit || cols.credit) {
       debit = debitParsed.hasNumber ? debitParsed.val : 0;
       credit = creditParsed.hasNumber ? creditParsed.val : 0;
+      if (debit === 0 && credit === 0) {
+        debitConf = 'low';
+        creditConf = 'low';
+        fcReasons.debit = 'No amount found in mapped Debit/Credit column';
+        fcReasons.credit = 'No amount found in mapped Debit/Credit column';
+      } else if (debit > 0 && credit > 0) {
+        debitConf = 'low';
+        creditConf = 'low';
+        fcReasons.debit = 'Both Debit and Credit columns populated on same row';
+        fcReasons.credit = 'Both Debit and Credit columns populated on same row';
+      } else {
+        fcReasons.debit = debit > 0 ? 'Extracted from mapped Debit column' : 'Empty mapped Debit column';
+        fcReasons.credit = credit > 0 ? 'Extracted from mapped Credit column' : 'Empty mapped Credit column';
+      }
     } else if (cols.amount && amountParsed.hasNumber) {
       const explicitDir = classifyDrCrText(rec.drCrText);
       if (explicitDir === 'credit' || amountParsed.isCr || amountParsed.isPositive) {
         credit = amountParsed.val;
+        finalFieldBoxes.credit = rec.amountBox;
+        fcReasons.credit = 'Confirmed by mapped Amount + Cr/+ indicator';
       } else if (explicitDir === 'debit' || amountParsed.isDr || amountParsed.isNegative) {
         debit = amountParsed.val;
+        finalFieldBoxes.debit = rec.amountBox;
+        fcReasons.debit = 'Confirmed by mapped Amount + Dr/- indicator';
       } else {
         // Uncertain direction when combined amount has neither sign nor Dr/Cr marker
         debit = amountParsed.val;
+        finalFieldBoxes.debit = rec.amountBox;
+        debitConf = 'low';
+        creditConf = 'low';
+        fcReasons.debit = 'Combined amount had no Dr/Cr indicator — direction uncertain';
+        fcReasons.credit = 'Combined amount had no Dr/Cr indicator — direction uncertain';
         needsManualReview = true;
         reviewReason =
           reviewReason || 'Combined amount had no Dr/Cr indicator — verify Debit/Credit direction';
       }
+    } else {
+      debitConf = 'low';
+      creditConf = 'low';
+      fcReasons.debit = 'No amount extracted in mapped columns';
+      fcReasons.credit = 'No amount extracted in mapped columns';
     }
 
     if (config.invertDebitCredit && !isNonTransactionRole(rowRole)) {
       const tmp = debit;
       debit = credit;
       credit = tmp;
+      const tmpBox = finalFieldBoxes.debit;
+      finalFieldBoxes.debit = finalFieldBoxes.credit;
+      finalFieldBoxes.credit = tmpBox;
     }
 
     const validationErrors: string[] = [];
-    if (!parseManualDateToken(rec.date)) validationErrors.push('Invalid transaction date');
+    const dateValid = Boolean(parseManualDateToken(rec.date));
+    if (!dateValid) validationErrors.push('Invalid transaction date');
     if (!isNonTransactionRole(rowRole)) {
       if (debit === 0 && credit === 0) validationErrors.push('Amount is zero');
       if (debit > 0 && credit > 0) validationErrors.push('Both debit and credit populated');
+    }
+
+    const descConf: FieldConfidenceLevel =
+      rec.descParts.length > 0 ? 'high' : rec.refParts.length > 0 ? 'medium' : 'low';
+    if (descConf === 'low') {
+      fcReasons.description = 'Description column empty — defaulted to placeholder';
+    }
+    const dateConf: FieldConfidenceLevel = dateValid ? 'high' : 'low';
+    if (!dateValid) fcReasons.date = 'Invalid date in mapped Date column';
+
+    const fieldConfidence: ExtractionFieldConfidence = {
+      date: dateConf,
+      description: descConf,
+      debit: debitConf,
+      credit: creditConf,
+      balance: balance !== undefined ? 'medium' : 'missing',
+      reasons: fcReasons,
+    };
+
+    if (!isNonTransactionRole(rowRole) && (dateConf === 'low' || debitConf === 'low' || creditConf === 'low')) {
+      needsManualReview = true;
     }
 
     const baseSig = `${rec.date}|${debit.toFixed(2)}|${credit.toFixed(2)}|${
@@ -1051,6 +1247,8 @@ export function parsePdfWithManualConfig(params: {
       needsManualReview,
       reviewReason,
       extractionConfidence,
+      fieldConfidence,
+      fieldBoxes: finalFieldBoxes,
       parserStrategy: strategyLabel,
       columnPositions: rec.colPos,
     });

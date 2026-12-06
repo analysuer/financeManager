@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   Columns3,
   Download,
+  Eye,
   FileSpreadsheet,
   FileText,
   FileUp,
@@ -29,6 +30,7 @@ import type {
   Category,
   Entity,
   ExtractionDiagnostics,
+  FinancialClassification,
   NavPage,
   ParsedRowPreview,
   PdfParserConfig,
@@ -56,13 +58,17 @@ import { computeDedupeHash, parseNarration } from '../lib/parser/narrationParser
 import { evaluateRulesForTransaction } from '../lib/engine/categorizationEngine';
 import { doesTransactionMatchEntity } from '../lib/engine/entityEngine';
 import { detectInternalTransfers } from '../lib/engine/transferDetector';
-import { inferTransactionClassification } from '../lib/engine/accountingEngine';
+import {
+  FINANCIAL_CLASSIFICATIONS,
+  inferTransactionClassification,
+} from '../lib/engine/accountingEngine';
 import { downloadBlob, formatINR, generateId } from '../lib/utils';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
 import { Button } from '../components/ui/button';
 import { Input, Label, SelectNative } from '../components/ui/input';
 import { PdfDebugPanel } from '../components/PdfDebugPanel';
 import { PdfManualColumnMapper } from '../components/PdfManualColumnMapper';
+import { VisualPdfDebugger } from '../components/VisualPdfDebugger';
 
 interface ImportPageProps {
   accounts: BankAccount[];
@@ -152,6 +158,7 @@ export function ImportPage({
   const [pdfPassword, setPdfPassword] = useState('');
   const [showRawPdfText, setShowRawPdfText] = useState(false);
   const [showPdfDebug, setShowPdfDebug] = useState(false);
+  const [showVisualPdfDebugger, setShowVisualPdfDebugger] = useState(false);
   const [showManualPdfMapper, setShowManualPdfMapper] = useState(false);
   const [activeCustomConfigId, setActiveCustomConfigId] = useState<string | null>(null);
   const [ocrProgress, setOcrProgress] = useState<{ active: boolean; status: string; pct: number }>({
@@ -1057,11 +1064,17 @@ export function ImportPage({
           }
         }
 
-        // Apply user-created automatic classification rule if matched; otherwise infer conservatively
+        // Apply manual classification chosen during import preview/debugger first,
+        // then user-created automatic classification rule, else infer conservatively
         const matchedRuleObj = row.suggestedRuleId
           ? liveRules.find((r) => r.id === row.suggestedRuleId)
           : undefined;
-        if (matchedRuleObj?.classification) {
+        if (row.classificationEdited && row.classification) {
+          tx.classification = row.classification;
+          tx.classificationStatus = 'manual';
+          tx.isInternalTransfer = row.classification === 'internal_transfer';
+          tx.classificationReason = 'Assigned manually during import review';
+        } else if (matchedRuleObj?.classification) {
           if (row.categoryConfidence === 'high') {
             tx.classification = matchedRuleObj.classification;
             tx.classificationStatus = 'auto';
@@ -1152,6 +1165,7 @@ export function ImportPage({
     setExtractionDiagnostics(null);
     setShowDiagnosticsDetails(false);
     setShowPdfDebug(false);
+    setShowVisualPdfDebugger(false);
     setShowManualPdfMapper(false);
     setActiveCustomConfigId(null);
     setPdfPassword('');
@@ -1607,6 +1621,18 @@ export function ImportPage({
                   </SelectNative>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
+                  {file && (
+                    <Button
+                      type="button"
+                      variant={showVisualPdfDebugger ? 'default' : 'outline'}
+                      size="sm"
+                      className="h-8 whitespace-nowrap"
+                      onClick={() => setShowVisualPdfDebugger((v) => !v)}
+                    >
+                      <Eye className="h-3.5 w-3.5" />
+                      Visual PDF Debugger
+                    </Button>
+                  )}
                   {pdfResult.positionedLines && pdfResult.positionedLines.length > 0 && (
                     <Button
                       type="button"
@@ -1627,10 +1653,28 @@ export function ImportPage({
                     onClick={() => setShowPdfDebug((v) => !v)}
                   >
                     <Bug className="h-3.5 w-3.5" />
-                    PDF Debug Mode
+                    Raw Text Debug
                   </Button>
                 </div>
               </div>
+            )}
+
+            {/* Visual Side-by-Side PDF Debugger on Step 2B */}
+            {showVisualPdfDebugger && !pdfResult.isPasswordProtected && file && (
+              <VisualPdfDebugger
+                file={file}
+                pdfPassword={pdfPassword || undefined}
+                pdfResult={pdfResult}
+                diagnostics={pdfResult.diagnostics}
+                previewRows={reconciledPreviewRows}
+                onUpdateRow={updatePreviewRow}
+                onSwapRowDebitCredit={handleSwapRowDebitCredit}
+                onToggleOpeningBalanceRow={handleToggleOpeningBalanceRow}
+                onToggleExcludeRow={handleToggleExcludeRow}
+                onPromoteUnrecognizedRow={handlePromoteUnrecognizedRow}
+                onOpenManualMapper={() => setShowManualPdfMapper(true)}
+                onClose={() => setShowVisualPdfDebugger(false)}
+              />
             )}
 
             {/* Inline Manual Column Mapper on Step 2B */}
@@ -1829,6 +1873,18 @@ export function ImportPage({
                       ))}
                     </optgroup>
                   </SelectNative>
+                  {file && pdfResult && (
+                    <Button
+                      type="button"
+                      variant={showVisualPdfDebugger ? 'default' : 'outline'}
+                      size="sm"
+                      className="whitespace-nowrap"
+                      onClick={() => setShowVisualPdfDebugger((v) => !v)}
+                    >
+                      <Eye className="h-3.5 w-3.5" />
+                      Visual PDF Debugger
+                    </Button>
+                  )}
                   {pdfResult?.positionedLines && pdfResult.positionedLines.length > 0 && (
                     <Button
                       type="button"
@@ -1850,7 +1906,7 @@ export function ImportPage({
                       onClick={() => setShowPdfDebug((v) => !v)}
                     >
                       <Bug className="h-3.5 w-3.5" />
-                      Debug Mode
+                      Raw Debug
                     </Button>
                   )}
                 </>
@@ -1898,6 +1954,24 @@ export function ImportPage({
           </CardHeader>
 
           <CardContent className="space-y-4">
+            {/* Visual Side-by-Side PDF Debugger on Step 3 */}
+            {showVisualPdfDebugger && fileType === 'pdf' && file && pdfResult && (
+              <VisualPdfDebugger
+                file={file}
+                pdfPassword={pdfPassword || undefined}
+                pdfResult={pdfResult}
+                diagnostics={extractionDiagnostics}
+                previewRows={reconciledPreviewRows}
+                onUpdateRow={updatePreviewRow}
+                onSwapRowDebitCredit={handleSwapRowDebitCredit}
+                onToggleOpeningBalanceRow={handleToggleOpeningBalanceRow}
+                onToggleExcludeRow={handleToggleExcludeRow}
+                onPromoteUnrecognizedRow={handlePromoteUnrecognizedRow}
+                onOpenManualMapper={() => setShowManualPdfMapper(true)}
+                onClose={() => setShowVisualPdfDebugger(false)}
+              />
+            )}
+
             {/* Inline Manual Column Mapper on Step 3 */}
             {showManualPdfMapper &&
               fileType === 'pdf' &&
@@ -2185,11 +2259,14 @@ export function ImportPage({
                     setPreviewRows((prev) =>
                       prev.map((r) => ({
                         ...r,
+                        userConfirmed: undefined,
                         selected:
                           !isNonTransactionRole(r.rowRole) &&
                           !r.isDuplicate &&
                           r.validationErrors.length === 0 &&
-                          !r.isUncertainOcr,
+                          !r.isUncertainOcr &&
+                          !r.needsManualReview &&
+                          r.reconciliation?.status !== 'mismatch',
                       }))
                     )
                   }
@@ -2199,7 +2276,7 @@ export function ImportPage({
               </div>
             </div>
 
-            {/* Editable Preview Grid with Running Balance, Reconciliation & Row Role Controls */}
+            {/* Editable Preview Grid with Running Balance, Reconciliation, Classification & Field Confidence */}
             <div className="max-h-[540px] overflow-auto rounded-md border border-border">
               <table className="w-full text-left text-xs">
                 <thead className="sticky top-0 z-10 border-b border-border bg-secondary text-muted-foreground">
@@ -2222,6 +2299,7 @@ export function ImportPage({
                               visibleSet.has(r.tempId)
                                 ? {
                                     ...r,
+                                    userConfirmed: checked ? true : undefined,
                                     selected:
                                       checked &&
                                       !isNonTransactionRole(r.rowRole) &&
@@ -2235,13 +2313,13 @@ export function ImportPage({
                       />
                     </th>
                     <th className="px-2.5 py-2.5 font-medium">Date</th>
-                    <th className="px-2.5 py-2.5 font-medium">Beneficiary, Ref &amp; Original Narration</th>
+                    <th className="px-2.5 py-2.5 font-medium">Description, Beneficiary &amp; Original PDF Narration</th>
                     <th className="px-2.5 py-2.5 font-medium">Debit (₹)</th>
                     <th className="px-2.5 py-2.5 font-medium">Credit (₹)</th>
                     <th className="px-2.5 py-2.5 font-medium">Balance (₹)</th>
                     <th className="px-2 py-2.5 text-center font-medium">Row Actions</th>
-                    <th className="px-2.5 py-2.5 font-medium">Category</th>
-                    <th className="px-2.5 py-2.5 font-medium">Validation &amp; Reconciliation</th>
+                    <th className="px-2.5 py-2.5 font-medium">Classification &amp; Category</th>
+                    <th className="px-2.5 py-2.5 font-medium">Field Confidence &amp; Reconciliation</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border">
@@ -2277,7 +2355,10 @@ export function ImportPage({
                               checked={row.selected}
                               disabled={nonTx}
                               onChange={(e) =>
-                                updatePreviewRow(row.tempId, { selected: e.target.checked })
+                                updatePreviewRow(row.tempId, {
+                                  selected: e.target.checked,
+                                  userConfirmed: e.target.checked ? true : undefined,
+                                })
                               }
                               className="mt-1 accent-primary disabled:opacity-40"
                             />
@@ -2296,19 +2377,31 @@ export function ImportPage({
                             )}
                           </td>
                           <td className="px-2.5 py-2 align-top">
-                            <Input
-                              value={row.beneficiary}
-                              disabled={nonTx}
-                              onChange={(e) =>
-                                updatePreviewRow(row.tempId, { beneficiary: e.target.value })
-                              }
-                              className="h-7 min-w-44 px-2 text-xs font-medium"
-                            />
+                            <div className="flex flex-col gap-1">
+                              <Input
+                                value={row.description}
+                                disabled={nonTx}
+                                onChange={(e) =>
+                                  updatePreviewRow(row.tempId, { description: e.target.value })
+                                }
+                                placeholder="Corrected narration / description"
+                                className="h-7 min-w-48 px-2 text-xs font-medium"
+                              />
+                              <Input
+                                value={row.beneficiary}
+                                disabled={nonTx}
+                                onChange={(e) =>
+                                  updatePreviewRow(row.tempId, { beneficiary: e.target.value })
+                                }
+                                placeholder="Beneficiary / Merchant"
+                                className="h-6 min-w-48 px-2 text-[11px] text-muted-foreground"
+                              />
+                            </div>
                             <div
-                              className="mt-1 max-w-sm truncate font-mono text-[11px] text-muted-foreground"
-                              title={row.originalNarration}
+                              className="mt-1 max-w-sm truncate font-mono text-[10px] text-muted-foreground"
+                              title={`Original statement narration (preserved verbatim): ${row.originalNarration}`}
                             >
-                              {row.originalNarration}
+                              Orig: {row.originalNarration}
                             </div>
                             {row.referenceNo && (
                               <div className="mt-0.5 font-mono text-[10px] text-muted-foreground">
@@ -2424,27 +2517,50 @@ export function ImportPage({
                             {nonTx ? (
                               <span className="text-[11px] text-muted-foreground">Not imported</span>
                             ) : (
-                              <SelectNative
-                                value={row.categoryId || ''}
-                                onChange={(e) =>
-                                  updatePreviewRow(row.tempId, {
-                                    categoryId: e.target.value || undefined,
-                                    categoryConfidence: e.target.value ? 'manual' : 'uncategorized',
-                                  })
-                                }
-                                className="h-7 w-36 px-2 text-xs"
-                              >
-                                <option value="">
-                                  {row.suggestedCategoryId
-                                    ? `Review: ${categoryMap.get(row.suggestedCategoryId)?.name || 'Suggested'}`
-                                    : 'Uncategorized'}
-                                </option>
-                                {categories.map((c) => (
-                                  <option key={c.id} value={c.id}>
-                                    {c.name}
+                              <div className="flex flex-col gap-1">
+                                <SelectNative
+                                  value={row.classification || ''}
+                                  onChange={(e) =>
+                                    updatePreviewRow(row.tempId, {
+                                      classification: (e.target.value || undefined) as
+                                        | FinancialClassification
+                                        | undefined,
+                                      classificationEdited: Boolean(e.target.value),
+                                    })
+                                  }
+                                  className="h-7 w-40 px-2 text-[11px]"
+                                  aria-label="Financial classification"
+                                >
+                                  <option value="">Treatment: Auto</option>
+                                  {FINANCIAL_CLASSIFICATIONS.map((c) => (
+                                    <option key={c.id} value={c.id}>
+                                      {c.shortLabel}
+                                    </option>
+                                  ))}
+                                </SelectNative>
+                                <SelectNative
+                                  value={row.categoryId || ''}
+                                  onChange={(e) =>
+                                    updatePreviewRow(row.tempId, {
+                                      categoryId: e.target.value || undefined,
+                                      categoryConfidence: e.target.value ? 'manual' : 'uncategorized',
+                                    })
+                                  }
+                                  className="h-7 w-40 px-2 text-[11px]"
+                                  aria-label="Transaction category"
+                                >
+                                  <option value="">
+                                    {row.suggestedCategoryId
+                                      ? `Review: ${categoryMap.get(row.suggestedCategoryId)?.name || 'Suggested'}`
+                                      : 'Category: Uncategorized'}
                                   </option>
-                                ))}
-                              </SelectNative>
+                                  {categories.map((c) => (
+                                    <option key={c.id} value={c.id}>
+                                      {c.name}
+                                    </option>
+                                  ))}
+                                </SelectNative>
+                              </div>
                             )}
                           </td>
                           <td className="whitespace-nowrap px-2.5 py-2 align-top text-[11px]">
@@ -2522,6 +2638,35 @@ export function ImportPage({
                                     · Cat {row.confidenceScore ?? 62}%
                                   </span>
                                 )}
+                              </div>
+                            )}
+                            {!nonTx && row.fieldConfidence && (
+                              <div className="mt-1 flex flex-wrap gap-1 font-mono text-[9px]">
+                                {(
+                                  [
+                                    ['Dt', row.fieldConfidence.date, row.fieldConfidence.reasons?.date],
+                                    ['Ds', row.fieldConfidence.description, row.fieldConfidence.reasons?.description],
+                                    ['Dr', row.fieldConfidence.debit, row.fieldConfidence.reasons?.debit],
+                                    ['Cr', row.fieldConfidence.credit, row.fieldConfidence.reasons?.credit],
+                                    ['Bl', row.fieldConfidence.balance, row.fieldConfidence.reasons?.balance],
+                                  ] as const
+                                ).map(([lbl, lvl, reason]) => (
+                                  <span
+                                    key={lbl}
+                                    title={`${lbl}: ${lvl.toUpperCase()}${reason ? ` — ${reason}` : ''}`}
+                                    className={`rounded border px-1 py-0.5 leading-none ${
+                                      lvl === 'high'
+                                        ? 'border-emerald-300/70 text-emerald-700 dark:border-emerald-800 dark:text-emerald-400'
+                                        : lvl === 'medium'
+                                          ? 'border-amber-300/70 text-amber-700 dark:border-amber-800 dark:text-amber-400'
+                                          : lvl === 'low'
+                                            ? 'border-red-300/80 bg-red-50/70 font-semibold text-red-700 dark:border-red-800 dark:bg-red-950/30 dark:text-red-300'
+                                            : 'border-border text-muted-foreground'
+                                    }`}
+                                  >
+                                    {lbl}:{lvl === 'high' ? '✓' : lvl === 'medium' ? '~' : lvl === 'low' ? '!' : '—'}
+                                  </span>
+                                ))}
                               </div>
                             )}
                           </td>

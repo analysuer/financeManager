@@ -341,6 +341,35 @@ export interface PdfParserConfig {
   updatedAt: string;
 }
 
+export interface PdfFieldBoundingBox {
+  pageNum: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  text: string;
+}
+
+export interface PdfRowFieldBoxes {
+  date?: PdfFieldBoundingBox;
+  narration?: PdfFieldBoundingBox[];
+  reference?: PdfFieldBoundingBox;
+  debit?: PdfFieldBoundingBox;
+  credit?: PdfFieldBoundingBox;
+  balance?: PdfFieldBoundingBox;
+}
+
+export type FieldConfidenceLevel = 'high' | 'medium' | 'low' | 'missing';
+
+export interface ExtractionFieldConfidence {
+  date: FieldConfidenceLevel;
+  description: FieldConfidenceLevel;
+  debit: FieldConfidenceLevel;
+  credit: FieldConfidenceLevel;
+  balance: FieldConfidenceLevel;
+  reasons?: Partial<Record<'date' | 'description' | 'debit' | 'credit' | 'balance', string>>;
+}
+
 export interface ParsedRowPreview {
   tempId: string;
   date: string;
@@ -354,9 +383,12 @@ export interface ParsedRowPreview {
   credit: number;
   balance?: number;
   transactionType: TransactionType;
+  classification?: FinancialClassification;
+  classificationEdited?: boolean;
   dedupeHash: string;
   isDuplicate: boolean;
   selected: boolean;
+  userConfirmed?: boolean;
   validationErrors: string[];
   categoryId?: string;
   suggestedCategoryId?: string;
@@ -372,6 +404,8 @@ export interface ParsedRowPreview {
   needsManualReview?: boolean;
   reviewReason?: string;
   extractionConfidence?: number;
+  fieldConfidence?: ExtractionFieldConfidence;
+  fieldBoxes?: PdfRowFieldBoxes;
   parserStrategy?: string;
   columnPositions?: PdfColumnPositions;
   reconciliation?: RowReconciliationResult;

@@ -84,6 +84,7 @@ export interface ColumnMapping {
 export interface PdfExtractionResult {
   fileType: 'pdf';
   pageCount: number;
+  pageDimensions?: Record<number, { width: number; height: number }>;
   extractedTextChars: number;
   isScannedLikely: boolean;
   hasScannedPages?: boolean;
@@ -943,12 +944,33 @@ export function recomputePreviewDuplicates(
 
     const isDuplicate = existingHashes.has(dedupeHash);
 
+    const nextFieldConfidence = row.fieldConfidence
+      ? {
+          ...row.fieldConfidence,
+          date: validDate ? ('high' as const) : ('low' as const),
+          description:
+            (row.description || row.originalNarration) &&
+            row.originalNarration !== 'Bank Transaction'
+              ? ('high' as const)
+              : ('low' as const),
+          debit:
+            !nonTx && (row.debit === 0 && row.credit === 0 || (row.debit > 0 && row.credit > 0))
+              ? ('low' as const)
+              : row.fieldConfidence.debit,
+          credit:
+            !nonTx && (row.debit === 0 && row.credit === 0 || (row.debit > 0 && row.credit > 0))
+              ? ('low' as const)
+              : row.fieldConfidence.credit,
+        }
+      : undefined;
+
     return {
       ...row,
       date: normalizedDate,
       dedupeHash,
       isDuplicate,
       validationErrors: errors,
+      fieldConfidence: nextFieldConfidence,
       selected: nonTx || isDuplicate || errors.length > 0 ? false : row.selected,
     };
   });

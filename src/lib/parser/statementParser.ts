@@ -38,6 +38,8 @@ import {
 // Use Vite-resolved static worker asset URL so PDF.js works reliably offline in dev and production builds
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
+export { pdfjsLib };
+
 const MIN_DIGITAL_CHARS_PER_PAGE = 45;
 const MAX_OCR_SCANNED_PAGES = 25;
 
@@ -170,6 +172,7 @@ export async function extractPdfPositionedLinesFromBuffer(
   password?: string
 ): Promise<{
   pageCount: number;
+  pageDimensions: Record<number, { width: number; height: number }>;
   pagesProcessed: number;
   totalChars: number;
   scannedPageNumbers: number[];
@@ -182,12 +185,18 @@ export async function extractPdfPositionedLinesFromBuffer(
   const pdf = await loadingTask.promise;
 
   const rawPages: Array<{ pageNum: number; items: RawPdfTextItem[] }> = [];
+  const pageDimensions: Record<number, { width: number; height: number }> = {};
   const scannedPageNumbers: number[] = [];
   let totalChars = 0;
   let readablePages = 0;
 
   for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
     const page = await pdf.getPage(pageNum);
+    const viewport = page.getViewport({ scale: 1 });
+    pageDimensions[pageNum] = {
+      width: Math.round(viewport.width * 100) / 100,
+      height: Math.round(viewport.height * 100) / 100,
+    };
     const textContent = await page.getTextContent();
     const { items: pageItems, pageChars } = extractRawItemsFromTextContent(textContent);
 
@@ -203,6 +212,7 @@ export async function extractPdfPositionedLinesFromBuffer(
   const lines = reconstructPdfPositionedLines(rawPages);
   return {
     pageCount: pdf.numPages,
+    pageDimensions,
     pagesProcessed: readablePages,
     totalChars,
     scannedPageNumbers,
@@ -222,7 +232,7 @@ export async function parsePdfFile(
   const safeHint: BankCode = bankPresetHint || 'GENERIC';
 
   try {
-    const { pageCount, pagesProcessed, totalChars, scannedPageNumbers, lines } =
+    const { pageCount, pageDimensions, pagesProcessed, totalChars, scannedPageNumbers, lines } =
       await extractPdfPositionedLinesFromBuffer(new Uint8Array(arrayBuffer), password);
 
     const isScannedLikely = pageCount > 0 && pagesProcessed === 0;
@@ -235,6 +245,7 @@ export async function parsePdfFile(
       return {
         fileType: 'pdf',
         pageCount,
+        pageDimensions,
         extractedTextChars: totalChars,
         isScannedLikely: true,
         hasScannedPages: true,
@@ -302,6 +313,7 @@ export async function parsePdfFile(
     return {
       fileType: 'pdf',
       pageCount,
+      pageDimensions,
       extractedTextChars: totalChars,
       isScannedLikely: false,
       hasScannedPages,

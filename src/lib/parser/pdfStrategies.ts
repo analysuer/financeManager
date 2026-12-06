@@ -2,9 +2,13 @@ import type {
   BalanceReconciliation,
   BankCode,
   ExtractionDiagnostics,
+  ExtractionFieldConfidence,
+  FieldConfidenceLevel,
   ParsedRowPreview,
   ParsedRowRole,
   PdfColumnPositions,
+  PdfFieldBoundingBox,
+  PdfRowFieldBoxes,
   PdfVisualColumnCluster,
   UnrecognizedRow,
 } from '../../types/finance';
@@ -322,23 +326,50 @@ export function reconstructPdfPositionedLines(
         const areAdjacentDistinctAmounts =
           (prevEndsWithDecimalAmount || prevEndsWithCurrencyAmount) && nextStartsWithNumber;
 
-        // Avoid fusing a standalone leading date directly into narration text without a space
+        // Avoid fusing a standalone complete date (numeric OR month-name like "01 Nov 2026" / "01 Sep '26")
+        // into adjacent narration or reference text (except a time suffix like "14:30" or "PM")
+        const isTimeContinuation = /^(?:\d{1,2}:\d{2}(?::\d{2})?|[AP]M)$/i.test(pieceStr);
         const prevIsCompleteDate =
-          /^\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}$/.test(prev.str) && /^[A-Za-z]/.test(pieceStr);
+          !isTimeContinuation &&
+          parseDateToken(prev.str) !== null &&
+          prev.str.length >= 6 &&
+          !/^\d{4}$/.test(prev.str);
+
+        // Avoid fusing narration/text into a standalone numeric/currency column when separated by a column gap
+        const nextIsStandaloneAmount =
+          /^(?:[+-]?\s*[₹$]\s*\d|(?:CR|DR)?\s*[+-]?\(?(?:\d{1,3}(?:,\d{2,3})+|\d+)\.\d{1,2}\)?)/i.test(
+            pieceStr
+          );
+        const prevIsTextAndNextIsAmount =
+          nextIsStandaloneAmount &&
+          /[A-Za-z]{2,}/.test(prev.str) &&
+          !/^(?:INR|RS|CR|DR)\.?$/i.test(prev.str) &&
+          gap > prevH * 0.35;
 
         // Glue split currency/numeric fragments (e.g. "-" + "₹" + "2,000", "12," + "345.00", "450" + ".00")
         const isSplitNumericFragment =
           !areAdjacentDistinctAmounts &&
+          !prevIsCompleteDate &&
           gap <= prevH * 0.65 &&
           ((/^[+-]$/.test(prev.str) && /^[₹$\d]/.test(pieceStr)) ||
             (/[₹$,.]$/.test(prev.str) && /^\d/.test(pieceStr)) ||
             (/\d$/.test(prev.str) && /^[.,]\d/.test(pieceStr)));
 
         // Tiny kerning / split-token gap: concatenate directly without space
-        if ((isSplitNumericFragment || gap <= prevH * 0.24) && !areAdjacentDistinctAmounts && !prevIsCompleteDate) {
+        if (
+          (isSplitNumericFragment || gap <= prevH * 0.24) &&
+          !areAdjacentDistinctAmounts &&
+          !prevIsCompleteDate &&
+          !prevIsTextAndNextIsAmount
+        ) {
           prev.str = `${prev.str}${pieceStr}`;
           prev.width = Math.max(prev.width, raw.x + w - prev.x);
-        } else if (gap <= prevH * 0.55 && !areAdjacentDistinctAmounts) {
+        } else if (
+          gap <= prevH * 0.55 &&
+          !areAdjacentDistinctAmounts &&
+          !prevIsCompleteDate &&
+          !prevIsTextAndNextIsAmount
+        ) {
           // Normal single space within the same table cell (e.g. "01 Sep '26", "1,250.00 Cr", "Withdrawal Amt.")
           prev.str = `${prev.str} ${pieceStr}`;
           prev.width = Math.max(prev.width, raw.x + w - prev.x);
@@ -544,6 +575,7 @@ export interface ExtractedAmountToken {
   xCenter?: number;
   xLeft?: number;
   xRight?: number;
+  box?: PdfFieldBoundingBox;
   isCr: boolean;
   isDr: boolean;
   isNegative: boolean;
@@ -1235,6 +1267,14 @@ function extractAmountTokensFromPositionedLine(
             xCenter: itemCenter,
             xLeft: itemLeft,
             xRight: itemRight,
+            box: {
+              pageNum: line.pageNum,
+              x: round2(itemLeft),
+              y: round2(line.y),
+              width: round2(Math.max(8, item.width)),
+              height: round2(item.height || 10),
+              text: trimmed,
+            },
           };
           if (pendingDir && !tok.isCr && !tok.isDr) {
             if (pendingDir === 'credit') tok.isCr = true;
@@ -1262,6 +1302,14 @@ function extractAmountTokensFromPositionedLine(
             xCenter: itemCenter,
             xLeft: itemLeft,
             xRight: itemRight,
+            box: {
+              pageNum: line.pageNum,
+              x: round2(itemLeft),
+              y: round2(line.y),
+              width: round2(Math.max(8, item.width)),
+              height: round2(item.height || 10),
+              text: trimmed,
+            },
             ...dir,
           };
           if (pendingDir && !tok.isCr && !tok.isDr) {
@@ -1416,7 +1464,7 @@ function extractValueDateFromLine(
   return undefined;
 }
 
-function inferDirectionFromNarration(text: string): 'debit' | 'credit' {
+function detectExplicitNarrationDirection(text: string): 'debit' | 'credit' | null {
   const u = text.toUpperCase();
   if (
     /\b(BY\s+TRANSFER|BY\s+CASH|NEFT\s+CR|NEFT\/CR|IMPS\s+CR|IMPS\/CR|RTGS\s+CR|RTGS\/CR|UPI\/CR|UPI-CR|UPI-CREDIT|UPIIN|CREDIT|SALARY|REFUND|INT\.PD|INTEREST\s*CR\.?|INTEREST\s+PAID|SB\s+INT|DIVIDEND|DEPOSIT|CASHBACK|REVERSAL|BY\s+CLG|OW\s+CLG)\b/.test(
@@ -1425,7 +1473,104 @@ function inferDirectionFromNarration(text: string): 'debit' | 'credit' {
   ) {
     return 'credit';
   }
-  return 'debit';
+  if (
+    /\b(TO\s+TRANSFER|TO\s+CASH|UPI\/DR|UPI-DR|UPI-DEBIT|UPIOUT|NEFT\s+DR|NEFT\/DR|IMPS\s+DR|IMPS\/DR|RTGS\s+DR|RTGS\/DR|WITHDRAWAL|WDL|ATM|ATW|NWD|POS|ECOM|CARD|ACH\s+D|NACH\s+DR|DEBIT|CHARGES|FEE|PENALTY|EMI|BILL\s*PAY|TO\s+CLG|IW\s+CLG)\b/.test(
+      u
+    )
+  ) {
+    return 'debit';
+  }
+  return null;
+}
+
+function buildUnionBox(
+  items: PdfPositionedItem[],
+  pageNum: number,
+  y: number
+): PdfFieldBoundingBox | undefined {
+  if (items.length === 0) return undefined;
+  const minX = Math.min(...items.map((it) => it.x));
+  const maxX = Math.max(...items.map((it) => it.x + Math.max(6, it.width)));
+  const maxH = Math.max(...items.map((it) => it.height || 10));
+  const text = items
+    .map((it) => it.str.trim())
+    .filter(Boolean)
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) return undefined;
+  return {
+    pageNum,
+    x: round2(minX),
+    y: round2(y),
+    width: round2(Math.max(8, maxX - minX)),
+    height: round2(maxH),
+    text,
+  };
+}
+
+function extractLineDateAndNarrationBoxes(
+  line: PdfPositionedLine,
+  geometry: PdfColumnGeometry,
+  isFirstLine: boolean
+): { dateBox?: PdfFieldBoundingBox; narrationBox?: PdfFieldBoundingBox } {
+  if (!line.items || line.items.length === 0) return {};
+
+  let dateItem: PdfPositionedItem | undefined;
+  if (isFirstLine) {
+    dateItem = line.items.find((it) => {
+      const t = it.str.trim();
+      if (!t) return false;
+      if (geometry.dateX !== undefined) {
+        const center = it.x + it.width / 2;
+        if (Math.abs(center - geometry.dateX) <= 44 && parseDateToken(t)) return true;
+      }
+      return Boolean(parseDateToken(t));
+    });
+  }
+
+  const narrItems: PdfPositionedItem[] = [];
+  for (const it of line.items) {
+    const trimmed = it.str.trim();
+    if (!trimmed) continue;
+    if (it === dateItem) continue;
+    const center = it.x + it.width / 2;
+    const right = it.x + it.width;
+
+    if (geometry.numericZoneStartX !== undefined && right >= geometry.numericZoneStartX) {
+      const narrationIsRightOfBalance =
+        geometry.narrationX !== undefined &&
+        geometry.balanceX !== undefined &&
+        geometry.narrationX > geometry.balanceX &&
+        geometry.balanceRightLimitX !== undefined &&
+        it.x >= geometry.balanceRightLimitX;
+      if (!narrationIsRightOfBalance) continue;
+    } else if (geometry.numericZoneStartX === undefined) {
+      // Without detected numeric zone, exclude pure amount / standalone Dr-Cr items
+      if (STANDALONE_TYPE_REGEX.test(trimmed)) continue;
+      if (extractAmountMatchesFromText(trimmed).length > 0 && !/[A-Za-z]{3,}/.test(trimmed.replace(/(?:INR|RS|CR|DR)/gi, ''))) {
+        continue;
+      }
+    }
+
+    if (isFirstLine) {
+      if (geometry.serialX !== undefined && Math.abs(center - geometry.serialX) <= 22 && /^\d{1,5}$/.test(trimmed)) {
+        continue;
+      }
+      if (geometry.valueDateX !== undefined && Math.abs(center - geometry.valueDateX) <= 38 && parseDateToken(trimmed)) {
+        continue;
+      }
+    }
+    if (geometry.refX !== undefined && Math.abs(center - geometry.refX) <= 28 && /^[-–—]+$/.test(trimmed)) {
+      continue;
+    }
+    narrItems.push(it);
+  }
+
+  return {
+    dateBox: dateItem ? buildUnionBox([dateItem], line.pageNum, line.y) : undefined,
+    narrationBox: buildUnionBox(narrItems, line.pageNum, line.y),
+  };
 }
 
 const STRONG_TX_START_PREFIX =
@@ -1443,6 +1588,9 @@ interface GroupedPdfRecord {
   amountTokens: ExtractedAmountToken[];
   geometry: PdfColumnGeometry;
   ocrConfidences: number[];
+  dateBox?: PdfFieldBoundingBox;
+  narrationBoxes: PdfFieldBoundingBox[];
+  refBox?: PdfFieldBoundingBox;
 }
 
 /**
@@ -1637,8 +1785,9 @@ export function parsePdfStatementWithStrategies(params: {
       const narrPart = extractNarrationPartFromLine(mergedLine, rowStart.restText, pageGeom, true);
       const valueDate = extractValueDateFromLine(mergedLine, rowStart.restText, pageGeom);
 
-      // Extract explicit reference number if positioned in refX column
+      // Extract explicit reference number & bounding box if positioned in refX column
       let explicitRefNo: string | undefined;
+      let refBox: PdfFieldBoundingBox | undefined;
       if (pageGeom.refX !== undefined && mergedLine.items.length > 0) {
         const refItem = mergedLine.items.find((it) => {
           const center = it.x + it.width / 2;
@@ -1648,8 +1797,13 @@ export function parsePdfStatementWithStrategies(params: {
             /[A-Z0-9]{5,}/i.test(it.str.trim())
           );
         });
-        if (refItem) explicitRefNo = refItem.str.trim();
+        if (refItem) {
+          explicitRefNo = refItem.str.trim();
+          refBox = buildUnionBox([refItem], mergedLine.pageNum, mergedLine.y);
+        }
       }
+
+      const { dateBox, narrationBox } = extractLineDateAndNarrationBoxes(mergedLine, pageGeom, true);
 
       const narrationParts: string[] = [];
       if (pendingPreDateNarration.length > 0) {
@@ -1673,6 +1827,9 @@ export function parsePdfStatementWithStrategies(params: {
         amountTokens,
         geometry: pageGeom,
         ocrConfidences,
+        dateBox,
+        narrationBoxes: narrationBox ? [narrationBox] : [],
+        refBox,
       });
 
       if (rowStart.consumedNextLine) {
@@ -1720,7 +1877,11 @@ export function parsePdfStatementWithStrategies(params: {
         current.rawLines.push(clean);
         if (line.ocrConfidence !== undefined) current.ocrConfidences.push(line.ocrConfidence);
         const narrPart = extractNarrationPartFromLine(line, clean, pageGeom, false);
-        if (narrPart) current.narrationParts.push(narrPart);
+        if (narrPart) {
+          current.narrationParts.push(narrPart);
+          const { narrationBox: contBox } = extractLineDateAndNarrationBoxes(line, pageGeom, false);
+          if (contBox) current.narrationBoxes.push(contBox);
+        }
         continue;
       }
 
@@ -1737,7 +1898,11 @@ export function parsePdfStatementWithStrategies(params: {
         current.amountTokens.push(lineAmounts[0]);
         current.rawLines.push(clean);
         const narrPart = extractNarrationPartFromLine(line, clean, pageGeom, false);
-        if (narrPart) current.narrationParts.push(narrPart);
+        if (narrPart) {
+          current.narrationParts.push(narrPart);
+          const { narrationBox: contBox } = extractLineDateAndNarrationBoxes(line, pageGeom, false);
+          if (contBox) current.narrationBoxes.push(contBox);
+        }
         continue;
       }
 
@@ -1746,6 +1911,8 @@ export function parsePdfStatementWithStrategies(params: {
           current.narrationParts.push(clean);
           current.rawLines.push(clean);
           if (line.ocrConfidence !== undefined) current.ocrConfidences.push(line.ocrConfidence);
+          const { narrationBox: contBox } = extractLineDateAndNarrationBoxes(line, pageGeom, false);
+          if (contBox) current.narrationBoxes.push(contBox);
         } else {
           skippedRows++;
         }
@@ -1799,7 +1966,17 @@ export function parsePdfStatementWithStrategies(params: {
 
   const chronologicalOrder = detectChronologicalOrder(orderProbe);
 
+  // Determine if this statement has explicit Separate Debit/Credit columns WITHOUT a Balance column
+  const explicitTwoColNoBalance =
+    primary.balanceX === undefined &&
+    primary.debitX !== undefined &&
+    primary.creditX !== undefined &&
+    primary.headerLineIndices.length > 0;
+
   const recordBalances: Array<number | undefined> = grouped.map((rec) => {
+    if (explicitTwoColNoBalance && rec.amountTokens.length === 2) {
+      return undefined;
+    }
     if (rec.amountTokens.length >= 2) {
       const lastTok = rec.amountTokens[rec.amountTokens.length - 1];
       return lastTok.isDr || lastTok.isNegative ? -lastTok.val : lastTok.val;
@@ -1810,8 +1987,9 @@ export function parsePdfStatementWithStrategies(params: {
   // Determine if this statement normally carries a running balance column
   const multiTokenRowCount = grouped.filter((g) => g.amountTokens.length >= 2).length;
   const statementHasBalanceCol =
-    primary.balanceX !== undefined ||
-    (grouped.length >= 3 && multiTokenRowCount >= Math.ceil(grouped.length * 0.6));
+    !explicitTwoColNoBalance &&
+    (primary.balanceX !== undefined ||
+      (grouped.length >= 3 && multiTokenRowCount >= Math.ceil(grouped.length * 0.6)));
 
   const occurrenceCounts = new Map<string, number>();
   const previews: ParsedRowPreview[] = [];
@@ -1865,6 +2043,18 @@ export function parsePdfStatementWithStrategies(params: {
     let debit = 0;
     let credit = 0;
     let balance: number | undefined;
+    let debitBox: PdfFieldBoundingBox | undefined;
+    let creditBox: PdfFieldBoundingBox | undefined;
+    let balanceBox: PdfFieldBoundingBox | undefined;
+
+    type DirectionSource =
+      | 'explicit_sign'
+      | 'balance_math'
+      | 'column_geometry'
+      | 'signed_currency_mode'
+      | 'explicit_narration'
+      | 'default_fallback';
+    const dirState: { source: DirectionSource } = { source: 'default_fallback' };
 
     let balanceBeforeTx: number | undefined;
     if (chronologicalOrder === 'descending') {
@@ -1873,11 +2063,101 @@ export function parsePdfStatementWithStrategies(params: {
       balanceBeforeTx = idx > 0 ? recordBalances[idx - 1] : openingBalance;
     }
 
+    const assignBySingleToken = (txTok: ExtractedAmountToken) => {
+      const amt = txTok.val;
+      if (txTok.isCr || txTok.isPositive) {
+        credit = amt;
+        creditBox = txTok.box;
+        dirState.source = 'explicit_sign';
+      } else if (txTok.isDr || txTok.isNegative) {
+        debit = amt;
+        debitBox = txTok.box;
+        dirState.source = 'explicit_sign';
+      } else if (balanceBeforeTx !== undefined && balance !== undefined) {
+        // 1st priority: exact mathematical running-balance transition!
+        if (Math.abs(balanceBeforeTx + amt - balance) <= 0.05) {
+          credit = amt;
+          creditBox = txTok.box;
+          dirState.source = 'balance_math';
+        } else if (Math.abs(balanceBeforeTx - amt - balance) <= 0.05) {
+          debit = amt;
+          debitBox = txTok.box;
+          dirState.source = 'balance_math';
+        } else if (strategy.signedCurrencyAmountMode && txTok.hasExplicitCurrency) {
+          credit = amt;
+          creditBox = txTok.box;
+          dirState.source = 'signed_currency_mode';
+        } else {
+          const geomDir = classifySingleAmountDirectionByGeometry(txTok, geom);
+          if (geomDir) {
+            if (geomDir === 'credit') {
+              credit = amt;
+              creditBox = txTok.box;
+            } else {
+              debit = amt;
+              debitBox = txTok.box;
+            }
+            dirState.source = 'column_geometry';
+          } else {
+            const explicitNarrDir = detectExplicitNarrationDirection(originalNarration);
+            if (explicitNarrDir) {
+              if (explicitNarrDir === 'credit') {
+                credit = amt;
+                creditBox = txTok.box;
+              } else {
+                debit = amt;
+                debitBox = txTok.box;
+              }
+              dirState.source = 'explicit_narration';
+            } else {
+              debit = amt;
+              debitBox = txTok.box;
+              dirState.source = 'default_fallback';
+            }
+          }
+        }
+      } else if (strategy.signedCurrencyAmountMode && txTok.hasExplicitCurrency) {
+        // Row #1 of Slice statement: unsigned positive ₹0.29 / ₹1,400 is credit (debits always have -₹)
+        credit = amt;
+        creditBox = txTok.box;
+        dirState.source = 'signed_currency_mode';
+      } else {
+        const geomDir = classifySingleAmountDirectionByGeometry(txTok, geom);
+        if (geomDir) {
+          if (geomDir === 'credit') {
+            credit = amt;
+            creditBox = txTok.box;
+          } else {
+            debit = amt;
+            debitBox = txTok.box;
+          }
+          dirState.source = 'column_geometry';
+        } else {
+          const explicitNarrDir = detectExplicitNarrationDirection(originalNarration);
+          if (explicitNarrDir) {
+            if (explicitNarrDir === 'credit') {
+              credit = amt;
+              creditBox = txTok.box;
+            } else {
+              debit = amt;
+              debitBox = txTok.box;
+            }
+            dirState.source = 'explicit_narration';
+          } else {
+            debit = amt;
+            debitBox = txTok.box;
+            dirState.source = 'default_fallback';
+          }
+        }
+      }
+    };
+
     if (rec.amountTokens.length >= 3) {
       const balTok = rec.amountTokens[rec.amountTokens.length - 1];
       const tokA = rec.amountTokens[rec.amountTokens.length - 3];
       const tokB = rec.amountTokens[rec.amountTokens.length - 2];
       balance = balTok.isDr || balTok.isNegative ? -balTok.val : balTok.val;
+      balanceBox = balTok.box;
 
       const isUnpositionedNarrationNumber =
         tokA.xCenter === undefined &&
@@ -1890,88 +2170,55 @@ export function parsePdfStatementWithStrategies(params: {
               Math.abs(balanceBeforeTx - tokB.val - balance) <= 0.05)));
 
       if (isUnpositionedNarrationNumber) {
-        const amt = tokB.val;
-        if (tokB.isCr || tokB.isPositive) credit = amt;
-        else if (tokB.isDr || tokB.isNegative) debit = amt;
-        else if (balanceBeforeTx !== undefined && balance !== undefined) {
-          if (Math.abs(balanceBeforeTx + amt - balance) <= 0.05) credit = amt;
-          else if (Math.abs(balanceBeforeTx - amt - balance) <= 0.05) debit = amt;
-          else if (strategy.signedCurrencyAmountMode && tokB.hasExplicitCurrency) credit = amt;
-          else if (inferDirectionFromNarration(originalNarration) === 'credit') credit = amt;
-          else debit = amt;
-        } else if (strategy.signedCurrencyAmountMode && tokB.hasExplicitCurrency) {
-          credit = amt;
-        } else if (inferDirectionFromNarration(originalNarration) === 'credit') {
-          credit = amt;
-        } else {
-          debit = amt;
-        }
+        assignBySingleToken(tokB);
       } else {
         const creditIsLeftOfDebit =
           geom.debitX !== undefined && geom.creditX !== undefined && geom.creditX < geom.debitX;
-        const candDebit = creditIsLeftOfDebit ? tokB.val : tokA.val;
-        const candCredit = creditIsLeftOfDebit ? tokA.val : tokB.val;
+        const debitTok = creditIsLeftOfDebit ? tokB : tokA;
+        const creditTok = creditIsLeftOfDebit ? tokA : tokB;
+        const candDebit = debitTok.val;
+        const candCredit = creditTok.val;
 
         if (candDebit > 0 && candCredit === 0) {
           debit = candDebit;
+          debitBox = debitTok.box;
+          dirState.source = 'column_geometry';
         } else if (candCredit > 0 && candDebit === 0) {
           credit = candCredit;
+          creditBox = creditTok.box;
+          dirState.source = 'column_geometry';
         } else {
           debit = candDebit;
           credit = candCredit;
+          debitBox = debitTok.box;
+          creditBox = creditTok.box;
+          dirState.source = 'default_fallback';
         }
       }
+    } else if (rec.amountTokens.length === 2 && explicitTwoColNoBalance) {
+      // Explicit 2-column Debit / Credit statement with no Balance column
+      const tokA = rec.amountTokens[0];
+      const tokB = rec.amountTokens[1];
+      const creditIsLeftOfDebit =
+        geom.debitX !== undefined && geom.creditX !== undefined && geom.creditX < geom.debitX;
+      const debitTok = creditIsLeftOfDebit ? tokB : tokA;
+      const creditTok = creditIsLeftOfDebit ? tokA : tokB;
+      debit = debitTok.val;
+      credit = creditTok.val;
+      if (debit > 0) debitBox = debitTok.box;
+      if (credit > 0) creditBox = creditTok.box;
+      dirState.source = debit > 0 && credit > 0 ? 'default_fallback' : 'column_geometry';
     } else if (rec.amountTokens.length === 2) {
       // Standard 2-token row: [Transaction Amount, Running Balance]
       const txTok = rec.amountTokens[0];
       const balTok = rec.amountTokens[1];
       balance = balTok.isDr || balTok.isNegative ? -balTok.val : balTok.val;
-      const amt = txTok.val;
-
-      if (txTok.isCr || txTok.isPositive) {
-        credit = amt;
-      } else if (txTok.isDr || txTok.isNegative) {
-        debit = amt;
-      } else if (balanceBeforeTx !== undefined && balance !== undefined) {
-        // 1st priority: exact mathematical running-balance transition!
-        if (Math.abs(balanceBeforeTx + amt - balance) <= 0.05) {
-          credit = amt;
-        } else if (Math.abs(balanceBeforeTx - amt - balance) <= 0.05) {
-          debit = amt;
-        } else if (strategy.signedCurrencyAmountMode && txTok.hasExplicitCurrency) {
-          // Slice Bank convention: negative (-₹) = debit, unsigned positive (₹) = credit
-          credit = amt;
-        } else {
-          const geomDir = classifySingleAmountDirectionByGeometry(txTok, geom);
-          const dir = geomDir || inferDirectionFromNarration(originalNarration);
-          if (dir === 'credit') credit = amt;
-          else debit = amt;
-        }
-      } else if (strategy.signedCurrencyAmountMode && txTok.hasExplicitCurrency) {
-        // Row #1 of Slice statement: unsigned positive ₹0.29 / ₹1,400 is credit (debits always have -₹)
-        credit = amt;
-      } else {
-        const geomDir = classifySingleAmountDirectionByGeometry(txTok, geom);
-        const dir = geomDir || inferDirectionFromNarration(originalNarration);
-        if (dir === 'credit') credit = amt;
-        else debit = amt;
-      }
+      balanceBox = balTok.box;
+      assignBySingleToken(txTok);
     } else {
       // Single numeric token on row (statement without balance column)
       const txTok = rec.amountTokens[0];
-      const amt = txTok.val;
-      if (txTok.isCr || txTok.isPositive) {
-        credit = amt;
-      } else if (txTok.isDr || txTok.isNegative) {
-        debit = amt;
-      } else if (strategy.signedCurrencyAmountMode && txTok.hasExplicitCurrency) {
-        credit = amt;
-      } else {
-        const geomDir = classifySingleAmountDirectionByGeometry(txTok, geom);
-        const dir = geomDir || inferDirectionFromNarration(originalNarration);
-        if (dir === 'credit') credit = amt;
-        else debit = amt;
-      }
+      assignBySingleToken(txTok);
     }
 
     const finalNarration = originalNarration || 'Bank Transaction';
@@ -1991,9 +2238,12 @@ export function parsePdfStatementWithStrategies(params: {
     if (isNonTransactionRole(rowRole)) {
       if (balance === undefined) {
         balance = credit > 0 ? credit : debit > 0 ? debit : undefined;
+        balanceBox = balanceBox || creditBox || debitBox;
       }
       debit = 0;
       credit = 0;
+      debitBox = undefined;
+      creditBox = undefined;
     }
 
     const avgRowOcrConf =
@@ -2009,7 +2259,8 @@ export function parsePdfStatementWithStrategies(params: {
     }
 
     const validationErrors: string[] = [];
-    if (!parseDateToken(rec.parsedDate)) validationErrors.push('Invalid transaction date');
+    const dateValid = Boolean(parseDateToken(rec.parsedDate));
+    if (!dateValid) validationErrors.push('Invalid transaction date');
     if (!isNonTransactionRole(rowRole)) {
       if (!Number.isFinite(debit) || !Number.isFinite(credit) || debit < 0 || credit < 0) {
         validationErrors.push('Invalid transaction amount');
@@ -2017,6 +2268,89 @@ export function parsePdfStatementWithStrategies(params: {
       if (debit === 0 && credit === 0) validationErrors.push('Amount is zero');
       if (debit > 0 && credit > 0) validationErrors.push('Both debit and credit populated');
     }
+
+    // Per-field extraction confidence (Date, Description, Debit, Credit, Balance)
+    const fcReasons: ExtractionFieldConfidence['reasons'] = {};
+    const dateConf: FieldConfidenceLevel = !dateValid
+      ? 'low'
+      : isUncertainOcr
+        ? 'low'
+        : avgRowOcrConf !== undefined && avgRowOcrConf < 85
+          ? 'medium'
+          : 'high';
+    if (dateConf === 'low') fcReasons.date = dateValid ? `Low OCR confidence (${avgRowOcrConf}%)` : 'Invalid date';
+
+    const descConf: FieldConfidenceLevel =
+      !originalNarration || finalNarration === 'Bank Transaction'
+        ? 'low'
+        : isUncertainOcr
+          ? 'low'
+          : 'high';
+    if (descConf === 'low') {
+      fcReasons.description =
+        !originalNarration || finalNarration === 'Bank Transaction'
+          ? 'No narration text extracted for this row'
+          : `Low OCR confidence (${avgRowOcrConf}%)`;
+    }
+
+    let debitConf: FieldConfidenceLevel = 'high';
+    let creditConf: FieldConfidenceLevel = 'high';
+    if (!isNonTransactionRole(rowRole)) {
+      if (validationErrors.some((e) => e.includes('amount') || e.includes('zero') || e.includes('Both'))) {
+        debitConf = 'low';
+        creditConf = 'low';
+        fcReasons.debit = 'Amount validation failed';
+        fcReasons.credit = 'Amount validation failed';
+      } else if (isUncertainOcr) {
+        debitConf = 'low';
+        creditConf = 'low';
+        fcReasons.debit = `Low OCR confidence (${avgRowOcrConf}%)`;
+        fcReasons.credit = `Low OCR confidence (${avgRowOcrConf}%)`;
+      } else if (dirState.source === 'default_fallback') {
+        debitConf = 'low';
+        creditConf = 'low';
+        fcReasons.debit = 'Debit/Credit direction could not be confirmed by column position, sign, balance math, or narration';
+        fcReasons.credit = 'Debit/Credit direction could not be confirmed by column position, sign, balance math, or narration';
+        needsManualReview = true;
+        reviewReason =
+          reviewReason ||
+          'Uncertain Debit/Credit direction — no column position, Dr/Cr sign, or balance transition confirmed it';
+      } else if (dirState.source === 'explicit_narration') {
+        debitConf = 'medium';
+        creditConf = 'medium';
+        fcReasons.debit = 'Direction inferred from narration keyword';
+        fcReasons.credit = 'Direction inferred from narration keyword';
+      } else {
+        const verifiedNote =
+          dirState.source === 'balance_math'
+            ? 'Verified by running balance transition'
+            : dirState.source === 'column_geometry'
+              ? 'Matched PDF column X-position'
+              : dirState.source === 'explicit_sign'
+                ? 'Explicit Dr/Cr or +/- sign'
+                : 'Signed currency format (-₹ debit / ₹ credit)';
+        fcReasons.debit = verifiedNote;
+        fcReasons.credit = verifiedNote;
+      }
+    }
+
+    const fieldConfidence: ExtractionFieldConfidence = {
+      date: dateConf,
+      description: descConf,
+      debit: debitConf,
+      credit: creditConf,
+      balance: balance !== undefined ? 'medium' : 'missing',
+      reasons: fcReasons,
+    };
+
+    const fieldBoxes: PdfRowFieldBoxes = {
+      date: rec.dateBox,
+      narration: rec.narrationBoxes.length > 0 ? rec.narrationBoxes : undefined,
+      reference: rec.refBox,
+      debit: debitBox,
+      credit: creditBox,
+      balance: balanceBox,
+    };
 
     const baseSig = `${rec.parsedDate}|${debit.toFixed(2)}|${credit.toFixed(2)}|${
       resolvedRef || finalNarration.toLowerCase()
@@ -2077,10 +2411,10 @@ export function parsePdfStatementWithStrategies(params: {
         : validationErrors.length > 0
           ? 35
           : needsManualReview
-            ? 60
+            ? 58
             : geom.amountMode !== 'unknown'
               ? 92
-              : 80;
+              : 82;
 
     const strategyLabel = forceBankStrategy ? `${strategy.name} (Manual Override)` : strategy.name;
 
@@ -2122,6 +2456,8 @@ export function parsePdfStatementWithStrategies(params: {
       needsManualReview,
       reviewReason,
       extractionConfidence,
+      fieldConfidence,
+      fieldBoxes,
       parserStrategy: strategyLabel,
       columnPositions,
     });

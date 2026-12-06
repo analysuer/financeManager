@@ -1849,7 +1849,144 @@ test('Row-by-row reconciliation flags debit/credit inversion with swapFixesBalan
   assert.equal(descRes.diagnostics.balanceReconciliation.chronologicalOrder, 'descending');
   assert.equal(descRes.rows[0].reconciliation?.status, 'mismatch');
   assert.equal(descRes.rows[0].reconciliation?.swapFixesBalance, true);
+  assert.equal(descRes.rows[0].selected, false);
+  assert.equal(descRes.rows[0].needsManualReview, true);
+  assert.equal(descRes.rows[0].fieldConfidence?.balance, 'low');
   assert.equal(descRes.rows[1].reconciliation?.status, 'matched');
+  assert.equal(descRes.rows[1].fieldConfidence?.balance, 'high');
+});
+
+// ---------------------------------------------------------------------------
+// 22. Exact PDF Field Bounding Boxes (Auto Strategy + Manual Config)
+// ---------------------------------------------------------------------------
+test('PDF extraction records exact per-field bounding boxes (date, narration, ref, debit, credit, balance) for visual overlay', () => {
+  const lines: PdfPositionedLine[] = [
+    makeLine(1, 760, [{ x: 30, str: 'GENERIC SYNTHETIC BANK' }]),
+    makeLine(1, 730, [
+      { x: 28, str: 'Date', width: 45 },
+      { x: 92, str: 'Description', width: 170 },
+      { x: 285, str: 'Ref No', width: 70 },
+      { x: 375, str: 'Debit', width: 55 },
+      { x: 448, str: 'Credit', width: 55 },
+      { x: 520, str: 'Balance', width: 65 },
+    ]),
+    makeLine(1, 705, [
+      { x: 28, str: '01/11/2026', width: 48 },
+      { x: 92, str: 'UPI-DEBIT-GROCERY STORE', width: 140 },
+      { x: 285, str: 'REF99887766', width: 64 },
+      { x: 378, str: '1,200.00', width: 45 },
+      { x: 520, str: '48,800.00', width: 55 },
+    ]),
+    makeLine(1, 693, [
+      { x: 92, str: 'ORDER #4421 BENGALURU', width: 135 },
+    ]),
+    makeLine(1, 672, [
+      { x: 28, str: '04/11/2026', width: 48 },
+      { x: 92, str: 'NEFT-CR-ACME PAYROLL', width: 130 },
+      { x: 285, str: 'UTR26308001', width: 64 },
+      { x: 450, str: '50,000.00', width: 52 },
+      { x: 520, str: '98,800.00', width: 55 },
+    ]),
+  ];
+
+  // Auto strategy check
+  const autoRes = parsePdfPositionedLines(lines, 'acc_box_auto', new Set(), undefined, 1);
+  assert.equal(autoRes.rows.length, 2);
+  const r0 = autoRes.rows[0];
+  assert.equal(r0.fieldBoxes?.date?.x, 28);
+  assert.equal(r0.fieldBoxes?.date?.y, 705);
+  assert.equal(r0.fieldBoxes?.narration?.length, 2);
+  assert.equal(r0.fieldBoxes?.reference?.x, 285);
+  assert.equal(r0.fieldBoxes?.debit?.x, 378);
+  assert.equal(r0.fieldBoxes?.credit, undefined);
+  assert.equal(r0.fieldBoxes?.balance?.x, 520);
+  assert.equal(r0.fieldConfidence?.date, 'high');
+  assert.equal(r0.fieldConfidence?.description, 'high');
+  assert.equal(r0.fieldConfidence?.debit, 'high');
+
+  const r1 = autoRes.rows[1];
+  assert.equal(r1.fieldBoxes?.credit?.x, 450);
+  assert.equal(r1.fieldBoxes?.debit, undefined);
+  assert.equal(r1.fieldConfidence?.balance, 'high');
+  assert.equal(r1.selected, true);
+
+  // Manual column config check
+  const manualRes = parsePdfWithManualConfig({
+    lines,
+    accountId: 'acc_box_manual',
+    existingHashes: new Set(),
+    pageCount: 1,
+    config: {
+      id: 'cfg_box',
+      name: 'Synthetic Template',
+      bankCode: 'GENERIC',
+      columns: {
+        date: { xMin: 20, xMax: 80 },
+        description: { xMin: 85, xMax: 270 },
+        reference: { xMin: 275, xMax: 365 },
+        debit: { xMin: 370, xMax: 435 },
+        credit: { xMin: 440, xMax: 508 },
+        balance: { xMin: 512, xMax: 590 },
+      },
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    },
+  });
+  assert.equal(manualRes.rows.length, 2);
+  assert.equal(manualRes.rows[0].fieldBoxes?.date?.x, 28);
+  assert.equal(manualRes.rows[0].fieldBoxes?.narration?.length, 2);
+  assert.equal(manualRes.rows[0].fieldBoxes?.debit?.x, 378);
+  assert.equal(manualRes.rows[1].fieldBoxes?.credit?.x, 450);
+  assert.equal(manualRes.rows[1].fieldConfidence?.balance, 'high');
+});
+
+// ---------------------------------------------------------------------------
+// 23. Per-Field Confidence Gating (Uncertain Debit/Credit Deselected by Default)
+// ---------------------------------------------------------------------------
+test('Rows with unverified debit/credit direction are flagged low-confidence and deselected by default', () => {
+  // Plain unpositioned single-amount line with neutral narration (no sign, no geometry, no balance, no Dr/Cr keyword)
+  const lines: PdfPositionedLine[] = [
+    {
+      pageNum: 1,
+      y: 700,
+      text: '05/11/2026 RAHUL SHARMA 2,500.00',
+      items: [],
+    },
+  ];
+  const res = parsePdfPositionedLines(lines, 'acc_uncertain', new Set(), 'GENERIC', 1);
+  assert.equal(res.rows.length, 1);
+  assert.equal(res.rows[0].fieldConfidence?.date, 'high');
+  assert.equal(res.rows[0].fieldConfidence?.debit, 'low');
+  assert.equal(res.rows[0].fieldConfidence?.credit, 'low');
+  assert.equal(res.rows[0].fieldConfidence?.balance, 'missing');
+  assert.equal(res.rows[0].needsManualReview, true);
+  assert.equal(res.rows[0].selected, false);
+});
+
+// ---------------------------------------------------------------------------
+// 24. Reconstructor Keeps Complete Month-Name Dates Separate From Adjacent Narration
+// ---------------------------------------------------------------------------
+test('reconstructPdfPositionedLines does not fuse complete month-name dates into adjacent narration tokens', () => {
+  const reconstructed = reconstructPdfPositionedLines([
+    {
+      pageNum: 1,
+      items: [
+        { x: 30, y: 700, width: 12, height: 9, str: '01' },
+        { x: 45, y: 700, width: 18, height: 9, str: 'Sep' },
+        { x: 66, y: 700, width: 14, height: 9, str: "'26" },
+        // Small gap (3.5pt <= 9*0.55) right after complete date: must stay separate item!
+        { x: 83.5, y: 700, width: 120, height: 9, str: 'UPI-Debit-Shop' },
+        // Gap right before standalone amount: must stay separate item!
+        { x: 207.5, y: 700, width: 42, height: 9, str: '-₹500.00' },
+      ],
+    },
+  ]);
+
+  assert.equal(reconstructed.length, 1);
+  assert.equal(reconstructed[0].items.length, 3);
+  assert.equal(reconstructed[0].items[0].str, "01 Sep '26");
+  assert.equal(reconstructed[0].items[1].str, 'UPI-Debit-Shop');
+  assert.equal(reconstructed[0].items[2].str, '-₹500.00');
 });
 
 async function run() {
