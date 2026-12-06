@@ -30,6 +30,7 @@ import {
   runAllRulesOnUncategorized,
 } from '../lib/engine/categorizationEngine';
 import { parseNarration } from '../lib/parser/narrationParser';
+import { getClassificationMeta } from '../lib/engine/accountingEngine';
 import { formatDateDisplay, formatINR, generateId } from '../lib/utils';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
 import { Button } from '../components/ui/button';
@@ -563,13 +564,26 @@ export function CategoriesRulesPage({
                                 ` (${rule.transactionDirection})`}
                             </td>
                             <td className="px-3 py-2.5">
-                              <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
-                                <span
-                                  className="h-2 w-2 rounded-xs"
-                                  style={{ backgroundColor: cat?.color || '#94a3b8' }}
-                                />
-                                {cat?.name || 'Deleted'}
-                              </span>
+                              {rule.classification && (
+                                <div className="font-medium text-primary">
+                                  {getClassificationMeta(rule.classification).shortLabel}
+                                </div>
+                              )}
+                              {cat ? (
+                                <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                                  <span
+                                    className="h-2 w-2 rounded-xs"
+                                    style={{ backgroundColor: cat.color || '#94a3b8' }}
+                                  />
+                                  {cat.name}
+                                </span>
+                              ) : rule.classification ? (
+                                <span className="text-[11px] text-muted-foreground">
+                                  No category (optional)
+                                </span>
+                              ) : (
+                                <span className="text-muted-foreground">Deleted</span>
+                              )}
                             </td>
                             <td className="px-3 py-2.5 font-mono tabular-nums">
                               <span

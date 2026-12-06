@@ -318,9 +318,15 @@ export async function restoreFullBackup(backup: BankLensBackup): Promise<void> {
   const categories = safeArray<Category>(rawData.categories, 'categories').filter(
     (c) => c && typeof c.id === 'string' && typeof c.name === 'string'
   );
-  let rules = safeArray<CategorizationRule>(rawData.rules, 'rules').filter(
-    (r) => r && typeof r.id === 'string' && typeof r.pattern === 'string' && typeof r.categoryId === 'string'
-  );
+  let rules = safeArray<CategorizationRule>(rawData.rules, 'rules')
+    .filter(
+      (r) =>
+        r &&
+        typeof r.id === 'string' &&
+        typeof r.pattern === 'string' &&
+        (typeof r.categoryId === 'string' || typeof r.classification === 'string')
+    )
+    .map((r) => ({ ...r, categoryId: typeof r.categoryId === 'string' ? r.categoryId : '' }));
   let entities = safeArray<Entity>(rawData.entities, 'entities').filter(
     (e) => e && typeof e.id === 'string' && typeof e.name === 'string'
   );

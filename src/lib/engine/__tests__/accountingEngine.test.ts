@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import type {
   BankAccount,
+  CategorizationRule,
+  Category,
   Entity,
   LoanRecord,
   LoanRepayment,
@@ -15,6 +17,11 @@ import {
   getTransactionActualIncome,
   inferTransactionClassification,
 } from '../accountingEngine';
+import {
+  getSuggestedCategoriesForClassification,
+  isCategoryOptionalForClassification,
+} from '../classificationCategories';
+import { evaluateRulesForTransaction } from '../categorizationEngine';
 
 function makeAccount(id: string, bankName: string, openingBalance = 0): BankAccount {
   return {
@@ -42,6 +49,7 @@ function makeTx(partial: Partial<Transaction> & Pick<Transaction, 'id' | 'accoun
     description: partial.description || narr,
     normalizedNarration: narr.toLowerCase(),
     beneficiary: partial.beneficiary || 'Counterparty',
+    upiId: partial.upiId,
     debit: partial.debit ?? 0,
     credit: partial.credit ?? 0,
     transactionType: partial.transactionType || 'UPI',
@@ -471,6 +479,78 @@ test('Conservative inference queues unknown credits and peer debits for review i
   assert.equal(m.actualIncome, 0);
   assert.equal(m.actualExpenses, 0);
   assert.equal(m.reviewClassificationCount, 2);
+});
+
+// =========================================================================
+// Test 7: Smart Category Suggestions per Financial Treatment & Classification-Only Rules
+// =========================================================================
+test('Smart category suggestions adapt to Financial Treatment and automatic rules work without forcing a category', () => {
+  const sampleCategories: Category[] = [
+    { id: 'cat_food', name: 'Food', subcategories: [], type: 'expense', color: '#ea580c', isDefault: true },
+    { id: 'cat_shopping', name: 'Shopping', subcategories: [], type: 'expense', color: '#7c3aed', isDefault: true },
+    { id: 'cat_travel', name: 'Travel', subcategories: [], type: 'expense', color: '#0284c7', isDefault: true },
+    { id: 'cat_bills', name: 'Bills', subcategories: [], type: 'expense', color: '#0d9488', isDefault: true },
+    { id: 'cat_salary', name: 'Salary', subcategories: [], type: 'income', color: '#16a34a', isDefault: true },
+    { id: 'cat_business', name: 'Business Income', subcategories: [], type: 'income', color: '#15803d', isDefault: true },
+    { id: 'cat_transfer', name: 'Internal Transfer', subcategories: [], type: 'transfer', color: '#475569', isDefault: true },
+  ];
+
+  const lentLabels = getSuggestedCategoriesForClassification('money_lent', sampleCategories).map((s) => s.label);
+  assert.ok(lentLabels.includes('Personal Loan'));
+  assert.ok(lentLabels.includes('Family Loan'));
+  assert.ok(lentLabels.includes('Friend Loan'));
+  assert.equal(isCategoryOptionalForClassification('money_lent'), true);
+
+  const expSuggestions = getSuggestedCategoriesForClassification('actual_expense', sampleCategories);
+  assert.ok(expSuggestions.some((s) => s.label === 'Food' && s.existingCategoryId === 'cat_food'));
+  assert.ok(expSuggestions.some((s) => s.label === 'Shopping' && s.existingCategoryId === 'cat_shopping'));
+  assert.ok(expSuggestions.some((s) => s.label === 'Travel' && s.existingCategoryId === 'cat_travel'));
+  assert.ok(expSuggestions.some((s) => s.label === 'Bills' && s.existingCategoryId === 'cat_bills'));
+
+  const incLabels = getSuggestedCategoriesForClassification('actual_income', sampleCategories).map((s) => s.label);
+  assert.ok(incLabels.includes('Salary'));
+  assert.ok(incLabels.includes('Business Income'));
+  assert.ok(incLabels.includes('Interest'));
+
+  const transferSuggestions = getSuggestedCategoriesForClassification('internal_transfer', sampleCategories);
+  assert.ok(transferSuggestions.some((s) => s.label === 'Own Account Transfer' && s.existingCategoryId === 'cat_transfer'));
+  assert.equal(isCategoryOptionalForClassification('internal_transfer'), true);
+
+  const recoveryLabels = getSuggestedCategoriesForClassification('loan_principal_recovered', sampleCategories).map((s) => s.label);
+  assert.ok(recoveryLabels.includes('Loan Recovery'));
+  assert.equal(isCategoryOptionalForClassification('loan_principal_recovered'), true);
+
+  // Classification-only automatic rule (no categoryId required)
+  const clsRule: CategorizationRule = {
+    id: 'rule_loan_mayank',
+    name: 'Money Lent: mayank@okaxis',
+    matchField: 'upiId',
+    matchType: 'exact',
+    pattern: 'mayank@okaxis',
+    transactionDirection: 'debit',
+    classification: 'money_lent',
+    categoryId: '',
+    confidence: 'high',
+    isPersonRule: true,
+    enabled: true,
+    hitCount: 1,
+    createdAt: '2026-06-01T00:00:00Z',
+  };
+
+  const sampleTx = makeTx({
+    id: 'tx_rule_test',
+    accountId: 'acc_1',
+    date: '2026-06-10',
+    debit: 25000,
+    beneficiary: 'Mayank Jain',
+    upiId: 'mayank@okaxis',
+    originalNarration: 'UPI/DR/123456/MAYANK/mayank@okaxis',
+  });
+
+  const evalRes = evaluateRulesForTransaction(sampleTx, [clsRule]);
+  assert.equal(evalRes.classification, 'money_lent');
+  assert.equal(evalRes.categoryId, undefined);
+  assert.equal(evalRes.confidence, 'high');
 });
 
 console.log(`\nAll ${passed} personal ledger accounting tests passed!`);

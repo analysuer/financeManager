@@ -1057,12 +1057,29 @@ export function ImportPage({
           }
         }
 
-        // Infer conservative financial classification (never assumes credit=income or peer debit=expense)
-        const inferredCls = inferTransactionClassification(tx);
-        tx.classification = inferredCls.classification;
-        tx.classificationStatus = inferredCls.classificationStatus;
-        tx.suggestedClassification = inferredCls.suggestedClassification;
-        tx.classificationReason = inferredCls.classificationReason;
+        // Apply user-created automatic classification rule if matched; otherwise infer conservatively
+        const matchedRuleObj = row.suggestedRuleId
+          ? liveRules.find((r) => r.id === row.suggestedRuleId)
+          : undefined;
+        if (matchedRuleObj?.classification) {
+          if (row.categoryConfidence === 'high') {
+            tx.classification = matchedRuleObj.classification;
+            tx.classificationStatus = 'auto';
+            tx.isInternalTransfer = matchedRuleObj.classification === 'internal_transfer';
+            tx.classificationReason = `Matched automatic rule "${matchedRuleObj.name}"`;
+          } else {
+            tx.classification = 'unclassified';
+            tx.classificationStatus = 'review';
+            tx.suggestedClassification = matchedRuleObj.classification;
+            tx.classificationReason = `Suggested by rule "${matchedRuleObj.name}" — please confirm`;
+          }
+        } else {
+          const inferredCls = inferTransactionClassification(tx);
+          tx.classification = inferredCls.classification;
+          tx.classificationStatus = inferredCls.classificationStatus;
+          tx.suggestedClassification = inferredCls.suggestedClassification;
+          tx.classificationReason = inferredCls.classificationReason;
+        }
 
         if (row.suggestedRuleId && (tx.categoryConfidence === 'high' || tx.categoryConfidence === 'review')) {
           ruleHitIncrements.set(

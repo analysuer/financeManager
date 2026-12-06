@@ -1,6 +1,7 @@
 import { db } from '../../db/database';
 import type {
   CategorizationRule,
+  FinancialClassification,
   RuleMatchField,
   RuleMatchType,
   Transaction,
@@ -22,6 +23,7 @@ export interface SimilarTransactionMatch {
 
 export interface RuleEvaluationResult {
   matchedRule?: CategorizationRule;
+  classification?: FinancialClassification;
   categoryId?: string;
   subcategory?: string;
   confidence: 'high' | 'review' | 'uncategorized';
@@ -294,7 +296,8 @@ export function evaluateRulesForTransaction(
 
     const candidate: RuleEvaluationResult = {
       matchedRule: rule,
-      categoryId: rule.categoryId,
+      classification: rule.classification,
+      categoryId: rule.categoryId || undefined,
       subcategory: rule.subcategory,
       confidence: effectiveConfidence,
       confidenceScore: matchedViaBrandAlias ? Math.max(score, 90) : score,
@@ -533,7 +536,8 @@ export function previewRuleMatches(
 export function suggestRuleDraftFromTransaction(
   tx: Transaction,
   categoryId: string,
-  subcategory?: string
+  subcategory?: string,
+  classification?: FinancialClassification
 ): Omit<CategorizationRule, 'id' | 'hitCount' | 'createdAt'> {
   const brand = detectCanonicalMerchantBrand(tx);
   const isMerchant = Boolean(brand) || isLikelyMerchantName(tx.beneficiary);
@@ -549,6 +553,7 @@ export function suggestRuleDraftFromTransaction(
       matchType: 'contains',
       pattern: cleanBrandPattern,
       transactionDirection: direction,
+      classification,
       categoryId,
       subcategory,
       confidence: 'high',
@@ -565,6 +570,7 @@ export function suggestRuleDraftFromTransaction(
       matchType: 'exact',
       pattern: tx.upiId,
       transactionDirection: direction,
+      classification,
       categoryId,
       subcategory,
       confidence: 'high',
@@ -579,6 +585,7 @@ export function suggestRuleDraftFromTransaction(
     matchType: isMerchant ? 'contains' : 'exact',
     pattern: tx.beneficiary || tx.normalizedNarration,
     transactionDirection: direction,
+    classification,
     categoryId,
     subcategory,
     confidence: isMerchant ? 'high' : 'review',

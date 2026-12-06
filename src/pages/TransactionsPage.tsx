@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  AlertCircle,
   ArrowDown,
   ArrowUp,
   Check,
@@ -10,6 +9,7 @@ import {
   Edit3,
   FileSpreadsheet,
   Filter,
+  Layers,
   RotateCcw,
   Search,
   Tags,
@@ -36,6 +36,7 @@ import {
   getTransactionActualIncome,
   isInternalTransferTx,
 } from '../lib/engine/accountingEngine';
+import { isCategoryOptionalForClassification } from '../lib/engine/classificationCategories';
 import {
   approveSuggestedClassification,
   bulkUpdateTransactionClassification,
@@ -56,6 +57,9 @@ import {
   DialogTitle,
 } from '../components/ui/dialog';
 import { SmartCategorizeModal } from '../components/SmartCategorizeModal';
+import { SmartCategoryPicker } from '../components/SmartCategoryPicker';
+import { ClassificationReviewQueue } from '../components/ClassificationReviewQueue';
+import { BulkClassifyModal } from '../components/BulkClassifyModal';
 
 interface TransactionsPageProps {
   accounts: BankAccount[];
@@ -94,8 +98,16 @@ export function TransactionsPage({
   const [bulkClassification, setBulkClassification] = useState<string>('');
 
   const [smartCatTx, setSmartCatTx] = useState<Transaction | null>(null);
+  const [bulkClassifyTarget, setBulkClassifyTarget] = useState<{
+    tx: Transaction;
+    classification?: FinancialClassification;
+    categoryId?: string;
+  } | null>(null);
+
   const [editingTx, setEditingTx] = useState<Transaction | null>(null);
   const [editDesc, setEditDesc] = useState('');
+  const [editDirection, setEditDirection] = useState<'debit' | 'credit'>('debit');
+  const [editAmount, setEditAmount] = useState('');
   const [editBenef, setEditBenef] = useState('');
   const [editCatId, setEditCatId] = useState('');
   const [editSubcat, setEditSubcat] = useState('');
@@ -110,6 +122,8 @@ export function TransactionsPage({
   const entityMap = useMemo(() => new Map(entities.map((e) => [e.id, e])), [entities]);
   const groupMap = useMemo(() => new Map(contactGroups.map((g) => [g.id, g])), [contactGroups]);
   const loanMap = useMemo(() => new Map(loans.map((l) => [l.id, l])), [loans]);
+
+  const isReviewQueueView = filters.classification === 'review_classification';
 
   // Reset pagination to page 1 when filters change (including external chart drill-downs)
   useEffect(() => {
@@ -134,6 +148,11 @@ export function TransactionsPage({
   const uniqueBanks = useMemo(
     () => Array.from(new Set(accounts.map((a) => a.bankName))).sort(),
     [accounts]
+  );
+
+  const entitySuggestions = useMemo(
+    () => Array.from(new Set(entities.map((e) => e.name))).sort((a, b) => a.localeCompare(b)),
+    [entities]
   );
 
   const filteredTransactions = useMemo(() => {
@@ -166,12 +185,14 @@ export function TransactionsPage({
           return false;
         }
 
-        if (filters.categoryId === 'uncategorized') {
-          if (!isUncategorizedTx(tx)) return false;
-        } else if (filters.categoryId === 'review') {
-          if (!isReviewQueueTx(tx)) return false;
-        } else if (filters.categoryId !== 'all') {
-          if (tx.categoryId !== filters.categoryId) return false;
+        if (!isReviewQueueView) {
+          if (filters.categoryId === 'uncategorized') {
+            if (!isUncategorizedTx(tx)) return false;
+          } else if (filters.categoryId === 'review') {
+            if (!isReviewQueueTx(tx)) return false;
+          } else if (filters.categoryId !== 'all') {
+            if (tx.categoryId !== filters.categoryId) return false;
+          }
         }
 
         if (filters.dateFrom && tx.date < filters.dateFrom) return false;
@@ -185,11 +206,13 @@ export function TransactionsPage({
           const entName = resolvedEnt?.name || '';
           const groupName = resolvedEnt?.groupId ? groupMap.get(resolvedEnt.groupId)?.name || '' : '';
           const clsLabel = getClassificationMeta(getEffectiveClassification(tx)).label;
+          const catName = tx.categoryId ? categoryMap.get(tx.categoryId)?.name || '' : '';
           const haystack = [
             tx.beneficiary,
             entName,
             groupName,
             clsLabel,
+            catName,
             tx.description,
             tx.originalNarration,
             tx.upiId || '',
@@ -211,17 +234,32 @@ export function TransactionsPage({
         else if (sortKey === 'beneficiary') cmp = a.beneficiary.localeCompare(b.beneficiary);
         return sortDir === 'asc' ? cmp : -cmp;
       });
-  }, [transactions, filters, sortKey, sortDir, entities, entityMap, groupMap]);
+  }, [
+    transactions,
+    filters,
+    isReviewQueueView,
+    sortKey,
+    sortDir,
+    entities,
+    entityMap,
+    groupMap,
+    categoryMap,
+  ]);
 
-  const reviewClassificationCount = useMemo(
+  const reviewClassificationTransactions = useMemo(
     () =>
-      transactions.filter(
-        (tx) =>
-          tx.classificationStatus === 'review' &&
-          (filters.accountId === 'all' || tx.accountId === filters.accountId)
-      ).length,
-    [transactions, filters.accountId]
+      transactions
+        .filter(
+          (tx) =>
+            tx.classificationStatus === 'review' &&
+            (filters.accountId === 'all' || tx.accountId === filters.accountId) &&
+            (filters.bankName === 'all' || tx.bankName === filters.bankName)
+        )
+        .sort((a, b) => b.date.localeCompare(a.date)),
+    [transactions, filters.accountId, filters.bankName]
   );
+
+  const reviewClassificationCount = reviewClassificationTransactions.length;
 
   const totals = useMemo(() => {
     let debit = 0;
@@ -251,6 +289,24 @@ export function TransactionsPage({
   ) => {
     setPage(1);
     onChangeFilters({ ...filters, [key]: val });
+  };
+
+  const switchToAllView = () => {
+    setPage(1);
+    onChangeFilters({
+      ...filters,
+      classification:
+        filters.classification === 'review_classification' ? 'all' : filters.classification,
+    });
+  };
+
+  const switchToReviewQueueView = () => {
+    setPage(1);
+    onChangeFilters({
+      ...filters,
+      classification: 'review_classification',
+      categoryId: 'all',
+    });
   };
 
   const toggleSort = (key: SortKey) => {
@@ -301,14 +357,14 @@ export function TransactionsPage({
         bulkClassification as FinancialClassification
       );
       toast.success(
-        `Classified ${count} transactions as ${getClassificationMeta(
+        `Set Financial Treatment to "${getClassificationMeta(
           bulkClassification as FinancialClassification
-        ).label}.`
+        ).label}" for ${count} transactions.`
       );
       setSelectedIds(new Set());
       setBulkClassification('');
     } catch {
-      toast.error('Bulk classification update failed.');
+      toast.error('Bulk treatment update failed.');
     }
   };
 
@@ -330,10 +386,18 @@ export function TransactionsPage({
   const openEditModal = (tx: Transaction) => {
     setEditingTx(tx);
     setEditDesc(tx.description);
+    const isDebit = tx.debit > 0 || tx.credit === 0;
+    setEditDirection(isDebit ? 'debit' : 'credit');
+    setEditAmount(String(isDebit ? tx.debit : tx.credit));
     setEditBenef(tx.beneficiary);
     setEditCatId(tx.categoryId || '');
     setEditSubcat(tx.subcategory || '');
-    setEditClassification(getEffectiveClassification(tx));
+    const effective = getEffectiveClassification(tx);
+    setEditClassification(
+      effective === 'unclassified' && tx.suggestedClassification
+        ? tx.suggestedClassification
+        : effective
+    );
     setEditLoanId(tx.loanId || '');
     setEditRepayPrincipal(
       tx.loanRepaymentPrincipal !== undefined
@@ -351,12 +415,24 @@ export function TransactionsPage({
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingTx) return;
+
+    const parsedAmt = Number(editAmount);
+    if (!Number.isFinite(parsedAmt) || parsedAmt < 0) {
+      toast.error('Enter a valid non-negative amount.');
+      return;
+    }
+
+    const nextDebit = editDirection === 'debit' ? Math.round(parsedAmt * 100) / 100 : 0;
+    const nextCredit = editDirection === 'credit' ? Math.round(parsedAmt * 100) / 100 : 0;
+
     try {
       await db.transactions.update(editingTx.id, {
         description: editDesc.trim() || editingTx.description,
         beneficiary: editBenef.trim() || editingTx.beneficiary,
+        debit: nextDebit,
+        credit: nextCredit,
         categoryId: editCatId || undefined,
-        subcategory: editSubcat || undefined,
+        subcategory: editCatId && editSubcat ? editSubcat : undefined,
         categoryConfidence: editCatId ? 'manual' : 'uncategorized',
         confidenceScore: editCatId ? 100 : undefined,
         matchReason: editCatId ? 'Edited manually' : undefined,
@@ -369,14 +445,14 @@ export function TransactionsPage({
         editClassification === 'loan_principal_recovered' ||
         editClassification === 'loan_interest_received';
 
-      if (isRepaymentCls && editLoanId && editingTx.credit > 0) {
+      if (isRepaymentCls && editLoanId && nextCredit > 0) {
         const principalNum =
           editClassification === 'loan_interest_received'
             ? 0
             : Math.max(0, Number(editRepayPrincipal) || 0);
         const interestNum =
           editClassification === 'loan_interest_received'
-            ? editingTx.credit
+            ? nextCredit
             : Math.max(0, Number(editRepayInterest) || 0);
         await recordLoanRepayment({
           loanId: editLoanId,
@@ -393,10 +469,11 @@ export function TransactionsPage({
           loanId: editClassification === 'money_lent' ? editLoanId || null : null,
           loanRepaymentPrincipal: undefined,
           loanRepaymentInterest: undefined,
+          categoryId: editCatId || null,
         });
       }
 
-      toast.success('Transaction and financial classification saved. Original narration preserved.');
+      toast.success('Transaction saved. Original bank narration preserved.');
       setEditingTx(null);
     } catch {
       toast.error('Failed to update transaction.');
@@ -406,9 +483,9 @@ export function TransactionsPage({
   const renderSortIcon = (key: SortKey) => {
     if (sortKey !== key) return null;
     return sortDir === 'asc' ? (
-      <ArrowUp className="inline h-3 w-3 ml-1" />
+      <ArrowUp className="ml-1 inline h-3 w-3" />
     ) : (
-      <ArrowDown className="inline h-3 w-3 ml-1" />
+      <ArrowDown className="ml-1 inline h-3 w-3" />
     );
   };
 
@@ -416,6 +493,69 @@ export function TransactionsPage({
 
   return (
     <div className="space-y-4">
+      {/* Mode Switcher: All Transactions vs Simplified Classification Review Queue */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div
+          className="inline-flex items-center gap-1 rounded-lg border border-border bg-secondary/40 p-1"
+          role="tablist"
+          aria-label="Transactions view mode"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={!isReviewQueueView}
+            onClick={switchToAllView}
+            className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+              !isReviewQueueView
+                ? 'bg-card text-foreground shadow-xs'
+                : 'text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            All Transactions
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={isReviewQueueView}
+            onClick={switchToReviewQueueView}
+            className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+              isReviewQueueView
+                ? 'bg-card text-foreground shadow-xs'
+                : 'text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            Classification Review Queue
+            {reviewClassificationCount > 0 ? (
+              <span className="ml-1.5 font-mono tabular-nums text-amber-600 dark:text-amber-400">
+                ({reviewClassificationCount})
+              </span>
+            ) : (
+              <span className="ml-1.5 font-mono tabular-nums text-muted-foreground">(0)</span>
+            )}
+          </button>
+        </div>
+
+        {/* Quiet 4-concept guide */}
+        <div className="hidden items-center gap-2 text-[11px] text-muted-foreground xl:flex">
+          <span>
+            <strong className="font-medium text-foreground">Financial Treatment</strong> = accounting
+            role
+          </span>
+          <span aria-hidden="true">·</span>
+          <span>
+            <strong className="font-medium text-foreground">Category</strong> = optional purpose
+          </span>
+          <span aria-hidden="true">·</span>
+          <span>
+            <strong className="font-medium text-foreground">Person / Merchant</strong> = counterparty
+          </span>
+          <span aria-hidden="true">·</span>
+          <span>
+            <strong className="font-medium text-foreground">Type</strong> = payment mode
+          </span>
+        </div>
+      </div>
+
       {/* Filter Toolbar */}
       <Card className="p-4">
         <div className="flex flex-wrap items-center gap-2.5">
@@ -424,7 +564,7 @@ export function TransactionsPage({
             <Input
               value={filters.search}
               onChange={(e) => updateFilter('search', e.target.value)}
-              placeholder="Search person, merchant, UPI ID, narration, notes..."
+              placeholder="Search person, merchant, description, narration, notes..."
               className="pl-9"
               aria-label="Search transactions"
             />
@@ -457,50 +597,54 @@ export function TransactionsPage({
             <option value="credit">Credits Only</option>
           </SelectNative>
 
-          <SelectNative
-            value={filters.classification || 'all'}
-            onChange={(e) => updateFilter('classification', e.target.value)}
-            className="w-48 text-xs"
-            aria-label="Filter by financial classification"
-          >
-            <option value="all">All Classifications</option>
-            <option value="review_classification">
-              Needs Classification Review ({reviewClassificationCount})
-            </option>
-            {FINANCIAL_CLASSIFICATIONS.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.label}
-              </option>
-            ))}
-          </SelectNative>
+          {!isReviewQueueView && (
+            <>
+              <SelectNative
+                value={filters.classification || 'all'}
+                onChange={(e) => updateFilter('classification', e.target.value)}
+                className="w-48 text-xs"
+                aria-label="Filter by financial treatment"
+              >
+                <option value="all">All Financial Treatments</option>
+                <option value="review_classification">
+                  Needs Confirmation ({reviewClassificationCount})
+                </option>
+                {FINANCIAL_CLASSIFICATIONS.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.label}
+                  </option>
+                ))}
+              </SelectNative>
 
-          <SelectNative
-            value={filters.categoryId}
-            onChange={(e) => updateFilter('categoryId', e.target.value)}
-            className="w-44 text-xs"
-            aria-label="Filter by category"
-          >
-            <option value="all">All Categories</option>
-            <option value="uncategorized">Uncategorized Only</option>
-            <option value="review">Needs Category Review</option>
-            {categories.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name}
-              </option>
-            ))}
-          </SelectNative>
+              <SelectNative
+                value={filters.categoryId}
+                onChange={(e) => updateFilter('categoryId', e.target.value)}
+                className="w-44 text-xs"
+                aria-label="Filter by expense or income category"
+              >
+                <option value="all">All Categories</option>
+                <option value="uncategorized">No Category Set</option>
+                <option value="review">Suggested Categories</option>
+                {categories.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </SelectNative>
+            </>
+          )}
 
           <Button
             variant="outline"
             size="sm"
             onClick={() => setShowAdvancedFilters((v) => !v)}
-            className="h-9"
+            className="h-9 whitespace-nowrap"
           >
             <Filter className="h-3.5 w-3.5" />
             More Filters
           </Button>
 
-          <Button variant="ghost" size="sm" onClick={onResetFilters} className="h-9">
+          <Button variant="ghost" size="sm" onClick={onResetFilters} className="h-9 whitespace-nowrap">
             <RotateCcw className="h-3.5 w-3.5" />
             Reset
           </Button>
@@ -534,7 +678,7 @@ export function TransactionsPage({
                 value={filters.minAmount}
                 onChange={(e) => updateFilter('minAmount', e.target.value)}
                 placeholder="0"
-                className="h-8 text-xs font-mono"
+                className="h-8 font-mono text-xs"
               />
             </div>
             <div className="space-y-1">
@@ -544,7 +688,7 @@ export function TransactionsPage({
                 value={filters.maxAmount}
                 onChange={(e) => updateFilter('maxAmount', e.target.value)}
                 placeholder="No limit"
-                className="h-8 text-xs font-mono"
+                className="h-8 font-mono text-xs"
               />
             </div>
             <div className="space-y-1">
@@ -554,14 +698,24 @@ export function TransactionsPage({
                 onChange={(e) => updateFilter('transactionType', e.target.value)}
                 className="h-8 text-xs"
               >
-                <option value="all">All Types</option>
-                {['UPI', 'NEFT', 'IMPS', 'RTGS', 'CARD', 'ATM', 'AUTO_DEBIT', 'CHARGES', 'OTHER'].map(
-                  (t) => (
-                    <option key={t} value={t}>
-                      {t}
-                    </option>
-                  )
-                )}
+                <option value="all">All Payment Types</option>
+                {[
+                  'UPI',
+                  'NEFT',
+                  'IMPS',
+                  'RTGS',
+                  'CARD',
+                  'ATM',
+                  'CHEQUE',
+                  'AUTO_DEBIT',
+                  'INTEREST',
+                  'CHARGES',
+                  'OTHER',
+                ].map((t) => (
+                  <option key={t} value={t}>
+                    {t}
+                  </option>
+                ))}
               </SelectNative>
             </div>
             <div className="flex items-end pb-1">
@@ -572,484 +726,543 @@ export function TransactionsPage({
                   onChange={(e) => updateFilter('includeInternalTransfers', e.target.checked)}
                   className="accent-primary"
                 />
-                <span>Include Internal Transfers</span>
+                <span>Show Internal Transfers</span>
               </label>
             </div>
           </div>
         )}
       </Card>
 
-      {/* Classification Review Queue Prompt */}
-      {reviewClassificationCount > 0 && filters.classification !== 'review_classification' && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-card px-3.5 py-2.5 text-xs">
-          <div className="flex items-center gap-2">
-            <AlertCircle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-            <span className="text-foreground">
-              <strong>{reviewClassificationCount}</strong> transaction
-              {reviewClassificationCount === 1 ? '' : 's'} need financial classification confirmation
-              (kept out of Actual Income &amp; Expenses until confirmed).
-            </span>
-          </div>
-          <Button
-            variant="outline"
-            size="sm"
-            className="h-7 px-2.5 text-xs whitespace-nowrap"
-            onClick={() => updateFilter('classification', 'review_classification')}
-          >
-            Filter Review Queue
-          </Button>
-        </div>
-      )}
-
-      {/* Contextual Summary & Bulk Actions Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
-        <div className="flex flex-wrap items-center gap-3">
-          <span className="font-medium text-foreground">
-            {filteredTransactions.length.toLocaleString('en-IN')} transactions
-          </span>
-          {filters.entityId !== 'all' && entityMap.get(filters.entityId) && (
-            <>
-              <span className="text-muted-foreground">·</span>
-              <span className="text-primary font-medium">
-                Beneficiary: {entityMap.get(filters.entityId)?.name}{' '}
-                <button
-                  type="button"
-                  onClick={() => updateFilter('entityId', 'all')}
-                  className="ml-1 text-muted-foreground hover:text-foreground cursor-pointer"
-                  aria-label="Clear beneficiary filter"
-                >
-                  ×
-                </button>
+      {/* Dedicated Simplified Review Queue View */}
+      {isReviewQueueView ? (
+        <ClassificationReviewQueue
+          reviewTransactions={filteredTransactions}
+          accounts={accounts}
+          categories={categories}
+          entities={entities}
+          contactGroups={contactGroups}
+          onOpenBulkClassify={(tx, selectedCls, selectedCatId) =>
+            setBulkClassifyTarget({
+              tx,
+              classification: selectedCls,
+              categoryId: selectedCatId,
+            })
+          }
+          onOpenEdit={openEditModal}
+          onBackToAll={switchToAllView}
+        />
+      ) : (
+        <>
+          {/* Contextual Summary & Bulk Actions Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="font-medium text-foreground">
+                {filteredTransactions.length.toLocaleString('en-IN')} transactions
               </span>
-            </>
-          )}
-          {filters.groupId && filters.groupId !== 'all' && groupMap.get(filters.groupId) && (
-            <>
-              <span className="text-muted-foreground">·</span>
-              <span className="text-primary font-medium">
-                Group: {groupMap.get(filters.groupId)?.name}{' '}
-                <button
-                  type="button"
-                  onClick={() => updateFilter('groupId', 'all')}
-                  className="ml-1 text-muted-foreground hover:text-foreground cursor-pointer"
-                  aria-label="Clear group filter"
-                >
-                  ×
-                </button>
+              {filters.entityId !== 'all' && entityMap.get(filters.entityId) && (
+                <>
+                  <span className="text-muted-foreground" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="font-medium text-primary">
+                    Person / Merchant: {entityMap.get(filters.entityId)?.name}{' '}
+                    <button
+                      type="button"
+                      onClick={() => updateFilter('entityId', 'all')}
+                      className="ml-1 text-muted-foreground hover:text-foreground cursor-pointer"
+                      aria-label="Clear person or merchant filter"
+                    >
+                      ×
+                    </button>
+                  </span>
+                </>
+              )}
+              {filters.groupId && filters.groupId !== 'all' && groupMap.get(filters.groupId) && (
+                <>
+                  <span className="text-muted-foreground" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="font-medium text-primary">
+                    Group: {groupMap.get(filters.groupId)?.name}{' '}
+                    <button
+                      type="button"
+                      onClick={() => updateFilter('groupId', 'all')}
+                      className="ml-1 text-muted-foreground hover:text-foreground cursor-pointer"
+                      aria-label="Clear group filter"
+                    >
+                      ×
+                    </button>
+                  </span>
+                </>
+              )}
+              <span className="text-muted-foreground" aria-hidden="true">
+                ·
               </span>
-            </>
-          )}
-          <span className="text-muted-foreground">·</span>
-          <span className="text-muted-foreground">
-            Actual Income:{' '}
-            <strong className="font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
-              {formatINR(totals.actualIncome)}
-            </strong>
-          </span>
-          <span className="text-muted-foreground">·</span>
-          <span className="text-muted-foreground">
-            Actual Expenses:{' '}
-            <strong className="font-mono tabular-nums text-foreground">
-              {formatINR(totals.actualExpenses)}
-            </strong>
-          </span>
-          <span className="text-muted-foreground">·</span>
-          <span className="text-muted-foreground">
-            Raw Dr/Cr:{' '}
-            <span className="font-mono tabular-nums">
-              {formatINR(totals.debit, false)} / {formatINR(totals.credit, false)}
-            </span>
-          </span>
-        </div>
+              <span className="text-muted-foreground">
+                Actual Income:{' '}
+                <strong className="font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                  {formatINR(totals.actualIncome)}
+                </strong>
+              </span>
+              <span className="text-muted-foreground" aria-hidden="true">
+                ·
+              </span>
+              <span className="text-muted-foreground">
+                Actual Expenses:{' '}
+                <strong className="font-mono tabular-nums text-foreground">
+                  {formatINR(totals.actualExpenses)}
+                </strong>
+              </span>
+              <span className="text-muted-foreground" aria-hidden="true">
+                ·
+              </span>
+              <span className="text-muted-foreground">
+                Raw Dr / Cr:{' '}
+                <span className="font-mono tabular-nums">
+                  {formatINR(totals.debit, false)} / {formatINR(totals.credit, false)}
+                </span>
+              </span>
+            </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {selectedIds.size > 0 && (
-            <div className="flex flex-wrap items-center gap-2 rounded-md border border-primary/40 bg-accent/50 px-2.5 py-1">
-              <span className="font-medium text-foreground">{selectedIds.size} selected</span>
-              <SelectNative
-                value={bulkClassification}
-                onChange={(e) => setBulkClassification(e.target.value)}
-                className="h-7 w-44 text-xs"
-                aria-label="Bulk financial classification"
-              >
-                <option value="">Classify ledger type...</option>
-                {FINANCIAL_CLASSIFICATIONS.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.label}
-                  </option>
-                ))}
-              </SelectNative>
+            <div className="flex flex-wrap items-center gap-2">
+              {selectedIds.size > 0 && (
+                <div className="flex flex-wrap items-center gap-2 rounded-md border border-primary/40 bg-accent/40 px-2.5 py-1">
+                  <span className="font-medium text-foreground">{selectedIds.size} selected</span>
+                  <SelectNative
+                    value={bulkClassification}
+                    onChange={(e) => setBulkClassification(e.target.value)}
+                    className="h-7 w-48 text-xs"
+                    aria-label="Bulk financial treatment"
+                  >
+                    <option value="">Set Financial Treatment...</option>
+                    {FINANCIAL_CLASSIFICATIONS.filter((c) => c.id !== 'unclassified').map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.label}
+                      </option>
+                    ))}
+                  </SelectNative>
+                  <Button
+                    size="sm"
+                    className="h-7 px-2.5 text-xs whitespace-nowrap"
+                    onClick={handleBulkAssignClassification}
+                    disabled={!bulkClassification}
+                  >
+                    Apply Treatment
+                  </Button>
+                  <span className="text-muted-foreground/50">|</span>
+                  <SelectNative
+                    value={bulkCategoryId}
+                    onChange={(e) => setBulkCategoryId(e.target.value)}
+                    className="h-7 w-40 text-xs"
+                    aria-label="Bulk optional category"
+                  >
+                    <option value="">Set Category (Optional)...</option>
+                    {categories.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </SelectNative>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-7 px-2.5 text-xs whitespace-nowrap"
+                    onClick={handleBulkAssignCategory}
+                    disabled={!bulkCategoryId}
+                  >
+                    <Tags className="h-3 w-3" />
+                    Apply
+                  </Button>
+                </div>
+              )}
+
               <Button
-                size="sm"
-                className="h-7 px-2.5 text-xs"
-                onClick={handleBulkAssignClassification}
-                disabled={!bulkClassification}
-              >
-                Classify
-              </Button>
-              <span className="text-muted-foreground/50">|</span>
-              <SelectNative
-                value={bulkCategoryId}
-                onChange={(e) => setBulkCategoryId(e.target.value)}
-                className="h-7 w-36 text-xs"
-              >
-                <option value="">Assign category...</option>
-                {categories.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </SelectNative>
-              <Button
-                size="sm"
                 variant="outline"
-                className="h-7 px-2.5 text-xs"
-                onClick={handleBulkAssignCategory}
-                disabled={!bulkCategoryId}
+                size="sm"
+                onClick={() =>
+                  exportTransactionsToCsv(filteredTransactions, accounts, categories, entities)
+                }
+                disabled={filteredTransactions.length === 0}
+                className="whitespace-nowrap"
               >
-                <Tags className="h-3 w-3" />
-                Apply
+                <Download className="h-3.5 w-3.5" />
+                CSV
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() =>
+                  exportTransactionsToExcel(filteredTransactions, accounts, categories, entities)
+                }
+                disabled={filteredTransactions.length === 0}
+                className="whitespace-nowrap"
+              >
+                <FileSpreadsheet className="h-3.5 w-3.5" />
+                Excel
               </Button>
             </div>
-          )}
+          </div>
 
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() =>
-              exportTransactionsToCsv(filteredTransactions, accounts, categories, entities)
-            }
-            disabled={filteredTransactions.length === 0}
-          >
-            <Download className="h-3.5 w-3.5" />
-            CSV
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() =>
-              exportTransactionsToExcel(filteredTransactions, accounts, categories, entities)
-            }
-            disabled={filteredTransactions.length === 0}
-          >
-            <FileSpreadsheet className="h-3.5 w-3.5" />
-            Excel
-          </Button>
-        </div>
-      </div>
-
-      {/* Main High-Density Financial Ledger Table */}
-      <Card className="overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-border bg-secondary/50 text-muted-foreground">
-              <tr>
-                <th className="w-9 px-3 py-3">
-                  <input
-                    type="checkbox"
-                    aria-label="Select visible transactions"
-                    checked={
-                      pageItems.length > 0 && pageItems.every((tx) => selectedIds.has(tx.id))
-                    }
-                    onChange={(e) => {
-                      if (e.target.checked) {
-                        setSelectedIds(new Set(pageItems.map((t) => t.id)));
-                      } else {
-                        setSelectedIds(new Set());
-                      }
-                    }}
-                    className="accent-primary"
-                  />
-                </th>
-                <th
-                  className="cursor-pointer whitespace-nowrap px-3 py-3 font-medium hover:text-foreground"
-                  onClick={() => toggleSort('date')}
-                >
-                  Date {renderSortIcon('date')}
-                </th>
-                <th className="whitespace-nowrap px-3 py-3 font-medium">Bank / Account</th>
-                <th className="px-3 py-3 font-medium">Description &amp; Narration</th>
-                <th
-                  className="cursor-pointer whitespace-nowrap px-3 py-3 font-medium hover:text-foreground"
-                  onClick={() => toggleSort('beneficiary')}
-                >
-                  Beneficiary / Merchant {renderSortIcon('beneficiary')}
-                </th>
-                <th
-                  className="cursor-pointer whitespace-nowrap px-3 py-3 text-right font-medium hover:text-foreground"
-                  onClick={() => toggleSort('debit')}
-                >
-                  Debit {renderSortIcon('debit')}
-                </th>
-                <th
-                  className="cursor-pointer whitespace-nowrap px-3 py-3 text-right font-medium hover:text-foreground"
-                  onClick={() => toggleSort('credit')}
-                >
-                  Credit {renderSortIcon('credit')}
-                </th>
-                <th className="whitespace-nowrap px-3 py-3 font-medium">Classification</th>
-                <th className="whitespace-nowrap px-3 py-3 font-medium">Category</th>
-                <th className="whitespace-nowrap px-3 py-3 font-medium">Type</th>
-                <th className="w-10 px-3 py-3 text-right font-medium">Edit</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-border">
-              {pageItems.length === 0 ? (
-                <tr>
-                  <td colSpan={11} className="px-6 py-12 text-center text-sm text-muted-foreground">
-                    No transactions match the current filters.
-                  </td>
-                </tr>
-              ) : (
-                pageItems.map((tx) => {
-                  const acc = accountMap.get(tx.accountId);
-                  const cat = tx.categoryId ? categoryMap.get(tx.categoryId) : undefined;
-                  const suggestedCat = tx.suggestedCategoryId
-                    ? categoryMap.get(tx.suggestedCategoryId)
-                    : undefined;
-                  const ent = resolveTransactionEntity(tx, entities, entityMap);
-                  const entGroup = ent?.groupId ? groupMap.get(ent.groupId) : undefined;
-                  const effectiveCls = getEffectiveClassification(tx);
-                  const clsMeta = getClassificationMeta(effectiveCls);
-                  const suggestedClsMeta = tx.suggestedClassification
-                    ? getClassificationMeta(tx.suggestedClassification)
-                    : undefined;
-                  const linkedLoan = tx.loanId ? loanMap.get(tx.loanId) : undefined;
-
-                  return (
-                    <tr
-                      key={tx.id}
-                      className="transition-colors hover:bg-secondary/35"
+          {/* Main Financial Ledger Table — 4 Concepts Clearly Separated */}
+          <Card className="overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-border bg-secondary/50 text-muted-foreground">
+                  <tr>
+                    <th className="w-9 px-3 py-3">
+                      <input
+                        type="checkbox"
+                        aria-label="Select visible transactions"
+                        checked={
+                          pageItems.length > 0 && pageItems.every((tx) => selectedIds.has(tx.id))
+                        }
+                        onChange={(e) => {
+                          if (e.target.checked) {
+                            setSelectedIds(new Set(pageItems.map((t) => t.id)));
+                          } else {
+                            setSelectedIds(new Set());
+                          }
+                        }}
+                        className="accent-primary"
+                      />
+                    </th>
+                    <th
+                      className="cursor-pointer whitespace-nowrap px-3 py-3 font-medium hover:text-foreground"
+                      onClick={() => toggleSort('date')}
                     >
-                      <td className="px-3 py-2.5 align-top">
-                        <input
-                          type="checkbox"
-                          checked={selectedIds.has(tx.id)}
-                          onChange={() => toggleSelectRow(tx.id)}
-                          className="mt-0.5 accent-primary"
-                        />
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2.5 align-top font-mono tabular-nums text-foreground">
-                        {formatDateDisplay(tx.date)}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2.5 align-top">
-                        <div className="font-medium text-foreground">{tx.bankName}</div>
-                        <div className="text-[11px] text-muted-foreground">
-                          {acc?.customName || 'Account'}
-                        </div>
-                      </td>
-                      <td className="max-w-xs px-3 py-2.5 align-top">
-                        <div className="truncate font-medium text-foreground" title={tx.description}>
-                          {tx.description}
-                        </div>
-                        <div
-                          className="truncate font-mono text-[11px] text-muted-foreground"
-                          title={tx.originalNarration}
-                        >
-                          {tx.originalNarration}
-                        </div>
-                        {tx.notes && (
-                          <div className="mt-0.5 truncate text-[11px] text-primary">
-                            Note: {tx.notes}
-                          </div>
-                        )}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2.5 align-top">
-                        <div className="font-medium text-foreground">
-                          {ent?.name || tx.beneficiary}
-                        </div>
-                        {ent && ent.name.toLowerCase() !== tx.beneficiary.trim().toLowerCase() && (
-                          <div className="text-[11px] text-muted-foreground">
-                            Raw: {tx.beneficiary}
-                          </div>
-                        )}
-                        {entGroup && (
-                          <div className="text-[11px] text-primary">
-                            Group: {entGroup.name}
-                          </div>
-                        )}
-                        {tx.upiId && (
-                          <div className="font-mono text-[11px] text-muted-foreground">
-                            {tx.upiId}
-                          </div>
-                        )}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2.5 text-right align-top font-mono font-medium tabular-nums text-foreground">
-                        {tx.debit > 0 ? formatINR(tx.debit) : '—'}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2.5 text-right align-top font-mono font-medium tabular-nums text-emerald-600 dark:text-emerald-400">
-                        {tx.credit > 0 ? formatINR(tx.credit) : '—'}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2.5 align-top">
-                        <div className="flex items-start gap-1">
-                          <button
-                            type="button"
-                            onClick={() => openEditModal(tx)}
-                            className="text-left hover:underline cursor-pointer"
-                            title={tx.classificationReason || clsMeta.description}
-                          >
-                            {tx.classificationStatus === 'review' ? (
-                              <div className="font-medium text-amber-600 dark:text-amber-400">
-                                Review
-                                {suggestedClsMeta ? `: ${suggestedClsMeta.shortLabel}` : ''}
-                              </div>
-                            ) : (
-                              <div
-                                className={`font-medium ${
-                                  effectiveCls === 'actual_income' ||
-                                  effectiveCls === 'loan_interest_received'
-                                    ? 'text-emerald-600 dark:text-emerald-400'
-                                    : effectiveCls === 'money_lent' ||
-                                        effectiveCls === 'loan_principal_recovered'
-                                      ? 'text-primary'
-                                      : effectiveCls === 'unclassified'
-                                        ? 'text-amber-600 dark:text-amber-400'
-                                        : 'text-foreground'
-                                }`}
-                              >
-                                {clsMeta.shortLabel}
-                              </div>
-                            )}
-                            {linkedLoan && (
-                              <div className="text-[11px] text-primary">
-                                Loan: {linkedLoan.borrowerName}
-                              </div>
-                            )}
-                            {tx.loanRepaymentInterest && tx.loanRepaymentInterest > 0 ? (
-                              <div className="font-mono text-[10px] tabular-nums text-emerald-600 dark:text-emerald-400">
-                                Int: {formatINR(tx.loanRepaymentInterest, false)}
-                              </div>
-                            ) : null}
-                          </button>
-                          {tx.classificationStatus === 'review' && suggestedClsMeta && (
-                            <button
-                              type="button"
-                              onClick={() => handleQuickApproveClassification(tx)}
-                              className="mt-0.5 rounded p-0.5 text-emerald-600 hover:bg-emerald-500/10 dark:text-emerald-400 cursor-pointer"
-                              title={`Confirm "${suggestedClsMeta.label}"`}
-                              aria-label={`Confirm ${suggestedClsMeta.label}`}
-                            >
-                              <Check className="h-3.5 w-3.5" />
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2.5 align-top">
-                        <div className="flex items-start gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => setSmartCatTx(tx)}
-                            className="group text-left hover:underline cursor-pointer"
-                            title={tx.matchReason || 'Click to categorize and apply smart rules'}
-                          >
-                            {cat ? (
-                              <div className="flex items-center gap-1.5">
-                                <span
-                                  className="h-2 w-2 shrink-0 rounded-xs"
-                                  style={{ backgroundColor: cat.color }}
-                                />
-                                <span className="font-medium text-foreground">{cat.name}</span>
-                              </div>
-                            ) : tx.categoryConfidence === 'review' && suggestedCat ? (
-                              <span className="font-medium text-amber-600 dark:text-amber-400">
-                                Review: {suggestedCat.name}{' '}
-                                <span className="font-mono text-[11px] tabular-nums">
-                                  ({tx.confidenceScore ?? 62}%)
-                                </span>
-                              </span>
-                            ) : (
-                              <span className="text-amber-600 dark:text-amber-400">
-                                Uncategorized · Set
-                              </span>
-                            )}
-                            {tx.subcategory ? (
-                              <div className="text-[11px] text-muted-foreground">
-                                {tx.subcategory}
-                                {tx.categoryConfidence === 'high' && tx.confidenceScore ? (
-                                  <span className="font-mono tabular-nums">
-                                    {' '}
-                                    · {tx.confidenceScore}%
-                                  </span>
-                                ) : null}
-                              </div>
-                            ) : tx.categoryConfidence === 'high' && tx.confidenceScore ? (
-                              <div className="font-mono text-[11px] tabular-nums text-muted-foreground">
-                                Auto · {tx.confidenceScore}%
-                              </div>
-                            ) : null}
-                          </button>
-                          {tx.categoryConfidence === 'review' && suggestedCat && (
-                            <button
-                              type="button"
-                              onClick={() => handleQuickApproveReview(tx)}
-                              className="mt-0.5 rounded p-0.5 text-emerald-600 hover:bg-emerald-500/10 dark:text-emerald-400 cursor-pointer"
-                              title={`Approve "${suggestedCat.name}" for ${tx.beneficiary}`}
-                              aria-label={`Approve ${suggestedCat.name}`}
-                            >
-                              <Check className="h-3.5 w-3.5" />
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2.5 align-top text-muted-foreground">
-                        <span>{tx.transactionType}</span>
-                        {tx.isInternalTransfer && (
-                          <div className="text-[11px] font-medium text-primary">Internal</div>
-                        )}
-                      </td>
-                      <td className="px-3 py-2.5 text-right align-top">
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="h-7 w-7"
-                          onClick={() => openEditModal(tx)}
-                          aria-label="Edit transaction details"
-                        >
-                          <Edit3 className="h-3.5 w-3.5" />
-                        </Button>
+                      Date {renderSortIcon('date')}
+                    </th>
+                    <th className="whitespace-nowrap px-3 py-3 font-medium">Bank / Account</th>
+                    <th className="px-3 py-3 font-medium">Description</th>
+                    <th
+                      className="cursor-pointer whitespace-nowrap px-3 py-3 font-medium hover:text-foreground"
+                      onClick={() => toggleSort('beneficiary')}
+                      title="Person or merchant involved in this transaction"
+                    >
+                      Person / Merchant {renderSortIcon('beneficiary')}
+                    </th>
+                    <th
+                      className="cursor-pointer whitespace-nowrap px-3 py-3 text-right font-medium hover:text-foreground"
+                      onClick={() => toggleSort('debit')}
+                    >
+                      Debit {renderSortIcon('debit')}
+                    </th>
+                    <th
+                      className="cursor-pointer whitespace-nowrap px-3 py-3 text-right font-medium hover:text-foreground"
+                      onClick={() => toggleSort('credit')}
+                    >
+                      Credit {renderSortIcon('credit')}
+                    </th>
+                    <th
+                      className="whitespace-nowrap px-3 py-3 font-medium"
+                      title="Accounting role of the money (Actual Expense, Money Lent, Actual Income, Capital, Internal Transfer, etc.)"
+                    >
+                      Financial Treatment
+                    </th>
+                    <th
+                      className="whitespace-nowrap px-3 py-3 font-medium"
+                      title="Optional purpose or nature (Food, Salary, Personal Loan, etc.)"
+                    >
+                      Expense / Income Category
+                    </th>
+                    <th
+                      className="whitespace-nowrap px-3 py-3 font-medium"
+                      title="Payment rail used (UPI, IMPS, NEFT, ATM, CARD, etc.)"
+                    >
+                      Type
+                    </th>
+                    <th className="w-12 px-3 py-3 text-right font-medium">Edit</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border">
+                  {pageItems.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={11}
+                        className="px-6 py-12 text-center text-sm text-muted-foreground"
+                      >
+                        No transactions match the current filters.
                       </td>
                     </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
+                  ) : (
+                    pageItems.map((tx) => {
+                      const acc = accountMap.get(tx.accountId);
+                      const cat = tx.categoryId ? categoryMap.get(tx.categoryId) : undefined;
+                      const suggestedCat = tx.suggestedCategoryId
+                        ? categoryMap.get(tx.suggestedCategoryId)
+                        : undefined;
+                      const ent = resolveTransactionEntity(tx, entities, entityMap);
+                      const entGroup = ent?.groupId ? groupMap.get(ent.groupId) : undefined;
+                      const effectiveCls = getEffectiveClassification(tx);
+                      const clsMeta = getClassificationMeta(effectiveCls);
+                      const suggestedClsMeta = tx.suggestedClassification
+                        ? getClassificationMeta(tx.suggestedClassification)
+                        : undefined;
+                      const linkedLoan = tx.loanId ? loanMap.get(tx.loanId) : undefined;
+                      const categoryOptional = isCategoryOptionalForClassification(effectiveCls);
 
-        {/* Pagination Footer */}
-        <div className="flex items-center justify-between border-t border-border px-4 py-3 text-xs text-muted-foreground">
-          <div>
-            Showing {filteredTransactions.length === 0 ? 0 : (safePage - 1) * PAGE_SIZE + 1}–
-            {Math.min(safePage * PAGE_SIZE, filteredTransactions.length)} of{' '}
-            {filteredTransactions.length.toLocaleString('en-IN')}
-          </div>
-          <div className="flex items-center gap-2">
-            <Button
-              variant="outline"
-              size="sm"
-              className="h-7 px-2"
-              disabled={safePage <= 1}
-              onClick={() => setPage((p) => Math.max(1, p - 1))}
-            >
-              <ChevronLeft className="h-3.5 w-3.5" />
-              Prev
-            </Button>
-            <span className="font-mono tabular-nums text-foreground">
-              Page {safePage} / {totalPages}
-            </span>
-            <Button
-              variant="outline"
-              size="sm"
-              className="h-7 px-2"
-              disabled={safePage >= totalPages}
-              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-            >
-              Next
-              <ChevronRight className="h-3.5 w-3.5" />
-            </Button>
-          </div>
-        </div>
-      </Card>
+                      return (
+                        <tr
+                          key={tx.id}
+                          className="transition-colors hover:bg-secondary/35"
+                        >
+                          <td className="px-3 py-2.5 align-top">
+                            <input
+                              type="checkbox"
+                              checked={selectedIds.has(tx.id)}
+                              onChange={() => toggleSelectRow(tx.id)}
+                              className="mt-0.5 accent-primary"
+                            />
+                          </td>
+
+                          {/* Date */}
+                          <td className="whitespace-nowrap px-3 py-2.5 align-top font-mono tabular-nums text-foreground">
+                            {formatDateDisplay(tx.date)}
+                          </td>
+
+                          {/* Bank / Account */}
+                          <td className="whitespace-nowrap px-3 py-2.5 align-top">
+                            <div className="font-medium text-foreground">{tx.bankName}</div>
+                            <div className="text-[11px] text-muted-foreground">
+                              {acc?.customName || 'Account'}
+                            </div>
+                          </td>
+
+                          {/* Description */}
+                          <td className="max-w-xs px-3 py-2.5 align-top">
+                            <div
+                              className="truncate font-medium text-foreground"
+                              title={tx.description}
+                            >
+                              {tx.description}
+                            </div>
+                            <div
+                              className="truncate font-mono text-[11px] text-muted-foreground"
+                              title={tx.originalNarration}
+                            >
+                              {tx.originalNarration}
+                            </div>
+                            {tx.notes && (
+                              <div className="mt-0.5 truncate text-[11px] text-primary">
+                                {tx.notes}
+                              </div>
+                            )}
+                          </td>
+
+                          {/* 1. Person / Merchant */}
+                          <td className="whitespace-nowrap px-3 py-2.5 align-top">
+                            <div className="font-medium text-foreground">
+                              {ent?.name || tx.beneficiary}
+                            </div>
+                            {entGroup && (
+                              <div className="text-[11px] text-muted-foreground">
+                                {entGroup.name}
+                              </div>
+                            )}
+                            {tx.upiId && (
+                              <div className="font-mono text-[11px] text-muted-foreground">
+                                {tx.upiId}
+                              </div>
+                            )}
+                          </td>
+
+                          {/* Debit */}
+                          <td className="whitespace-nowrap px-3 py-2.5 text-right align-top font-mono font-medium tabular-nums text-foreground">
+                            {tx.debit > 0 ? formatINR(tx.debit) : '—'}
+                          </td>
+
+                          {/* Credit */}
+                          <td className="whitespace-nowrap px-3 py-2.5 text-right align-top font-mono font-medium tabular-nums text-emerald-600 dark:text-emerald-400">
+                            {tx.credit > 0 ? formatINR(tx.credit) : '—'}
+                          </td>
+
+                          {/* 2. Financial Treatment (Accounting Role) */}
+                          <td className="whitespace-nowrap px-3 py-2.5 align-top">
+                            {tx.classificationStatus === 'review' ? (
+                              <div className="space-y-0.5">
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditModal(tx)}
+                                    className="text-left font-medium text-amber-600 hover:underline dark:text-amber-400 cursor-pointer"
+                                    title={tx.classificationReason || 'Confirm financial treatment'}
+                                  >
+                                    Needs Confirmation
+                                  </button>
+                                  {suggestedClsMeta && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleQuickApproveClassification(tx)}
+                                      className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-400 cursor-pointer"
+                                      title={`Confirm as "${suggestedClsMeta.label}"`}
+                                      aria-label={`Confirm ${suggestedClsMeta.label}`}
+                                    >
+                                      <Check className="h-3 w-3" />
+                                      Confirm
+                                    </button>
+                                  )}
+                                </div>
+                                {suggestedClsMeta && (
+                                  <div className="text-[11px] text-muted-foreground">
+                                    Suggested: {suggestedClsMeta.shortLabel}
+                                  </div>
+                                )}
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => openEditModal(tx)}
+                                className="text-left hover:underline cursor-pointer"
+                                title={tx.classificationReason || clsMeta.description}
+                              >
+                                <div
+                                  className={`font-medium ${
+                                    effectiveCls === 'actual_income' ||
+                                    effectiveCls === 'loan_interest_received'
+                                      ? 'text-emerald-600 dark:text-emerald-400'
+                                      : effectiveCls === 'money_lent' ||
+                                          effectiveCls === 'loan_principal_recovered'
+                                        ? 'text-primary'
+                                        : effectiveCls === 'unclassified'
+                                          ? 'text-amber-600 dark:text-amber-400'
+                                          : 'text-foreground'
+                                  }`}
+                                >
+                                  {clsMeta.shortLabel}
+                                </div>
+                                {linkedLoan && (
+                                  <div className="text-[11px] text-primary">
+                                    Loan · {linkedLoan.borrowerName}
+                                  </div>
+                                )}
+                                {tx.loanRepaymentInterest && tx.loanRepaymentInterest > 0 ? (
+                                  <div className="font-mono text-[10px] tabular-nums text-emerald-600 dark:text-emerald-400">
+                                    Int: {formatINR(tx.loanRepaymentInterest, false)}
+                                  </div>
+                                ) : null}
+                              </button>
+                            )}
+                          </td>
+
+                          {/* 3. Expense / Income Category (Optional Purpose) */}
+                          <td className="whitespace-nowrap px-3 py-2.5 align-top">
+                            <div className="flex items-start gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setSmartCatTx(tx)}
+                                className="group text-left hover:underline cursor-pointer"
+                                title={
+                                  tx.matchReason ||
+                                  'Optional category — click to assign or apply across similar transactions'
+                                }
+                              >
+                                {cat ? (
+                                  <div>
+                                    <div className="flex items-center gap-1.5">
+                                      <span
+                                        className="h-2 w-2 shrink-0 rounded-xs"
+                                        style={{ backgroundColor: cat.color }}
+                                      />
+                                      <span className="font-medium text-foreground">{cat.name}</span>
+                                    </div>
+                                    {tx.subcategory && (
+                                      <div className="text-[11px] text-muted-foreground">
+                                        {tx.subcategory}
+                                      </div>
+                                    )}
+                                  </div>
+                                ) : tx.categoryConfidence === 'review' && suggestedCat ? (
+                                  <div className="text-muted-foreground">
+                                    <span className="text-foreground">{suggestedCat.name}</span>
+                                    <div className="text-[11px] text-muted-foreground">
+                                      Suggested
+                                    </div>
+                                  </div>
+                                ) : categoryOptional ? (
+                                  <span className="text-muted-foreground/70 group-hover:text-foreground">
+                                    —
+                                  </span>
+                                ) : (
+                                  <span className="text-muted-foreground group-hover:text-primary">
+                                    Add category
+                                  </span>
+                                )}
+                              </button>
+                              {!cat && tx.categoryConfidence === 'review' && suggestedCat && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleQuickApproveReview(tx)}
+                                  className="mt-0.5 rounded p-0.5 text-emerald-600 hover:bg-emerald-500/10 dark:text-emerald-400 cursor-pointer"
+                                  title={`Accept suggested category "${suggestedCat.name}"`}
+                                  aria-label={`Accept ${suggestedCat.name}`}
+                                >
+                                  <Check className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </td>
+
+                          {/* 4. Transaction Type (Payment Rail Only — No Duplicate Labels) */}
+                          <td className="whitespace-nowrap px-3 py-2.5 align-top font-mono text-[11px] text-muted-foreground">
+                            {tx.transactionType}
+                          </td>
+
+                          {/* Edit */}
+                          <td className="px-3 py-2.5 text-right align-top">
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              className="h-7 w-7"
+                              onClick={() => openEditModal(tx)}
+                              aria-label="Edit transaction"
+                            >
+                              <Edit3 className="h-3.5 w-3.5" />
+                            </Button>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Pagination Footer */}
+            <div className="flex items-center justify-between border-t border-border px-4 py-3 text-xs text-muted-foreground">
+              <div>
+                Showing {filteredTransactions.length === 0 ? 0 : (safePage - 1) * PAGE_SIZE + 1}–
+                {Math.min(safePage * PAGE_SIZE, filteredTransactions.length)} of{' '}
+                {filteredTransactions.length.toLocaleString('en-IN')}
+              </div>
+              <div className="flex items-center gap-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-7 px-2"
+                  disabled={safePage <= 1}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                  Prev
+                </Button>
+                <span className="font-mono tabular-nums text-foreground">
+                  Page {safePage} / {totalPages}
+                </span>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-7 px-2"
+                  disabled={safePage >= totalPages}
+                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                >
+                  Next
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+            </div>
+          </Card>
+        </>
+      )}
 
       {/* Smart Categorization Modal */}
       <SmartCategorizeModal
@@ -1060,62 +1273,120 @@ export function TransactionsPage({
         allTransactions={transactions}
       />
 
-      {/* Edit Transaction Modal (Preserves originalNarration!) */}
+      {/* Bulk Classify Similar & Create Automatic Rule Modal */}
+      <BulkClassifyModal
+        open={Boolean(bulkClassifyTarget)}
+        onOpenChange={(o) => !o && setBulkClassifyTarget(null)}
+        transaction={bulkClassifyTarget?.tx || null}
+        initialClassification={bulkClassifyTarget?.classification}
+        initialCategoryId={bulkClassifyTarget?.categoryId}
+        categories={categories}
+        allTransactions={transactions}
+      />
+
+      {/* Simplified Edit Transaction Modal (Preserves originalNarration!) */}
       <Dialog open={Boolean(editingTx)} onOpenChange={(o) => !o && setEditingTx(null)}>
-        <DialogContent>
+        <DialogContent className="max-h-[90vh] max-w-xl overflow-y-auto">
           <DialogHeader>
             <DialogTitle>Edit Transaction</DialogTitle>
             <DialogDescription>
-              Update display labels, category, or notes. Original bank narration is strictly preserved.
+              Update description, amount, person or merchant, financial treatment, optional
+              category, or notes. Original bank narration is never altered.
             </DialogDescription>
           </DialogHeader>
 
           {editingTx && (
             <form onSubmit={handleSaveEdit} className="space-y-4">
+              {/* Read-only Bank Context */}
               <div className="rounded-md border border-border bg-secondary/40 p-3 text-xs">
-                <div className="font-medium text-muted-foreground">
-                  Original Statement Narration (Read-Only)
-                </div>
-                <div className="mt-1 break-all font-mono text-foreground">
-                  {editingTx.originalNarration}
-                </div>
-                <div className="mt-1.5 flex items-center gap-3 text-muted-foreground">
-                  <span>{formatDateDisplay(editingTx.date)}</span>
-                  <span>·</span>
+                <div className="flex flex-wrap items-center gap-2 text-muted-foreground">
+                  <span className="font-mono tabular-nums text-foreground">
+                    {formatDateDisplay(editingTx.date)}
+                  </span>
+                  <span aria-hidden="true">·</span>
                   <span>{editingTx.bankName}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono text-foreground">{editingTx.transactionType}</span>
                   {editingTx.referenceNo && (
                     <>
-                      <span>·</span>
+                      <span aria-hidden="true">·</span>
                       <span className="font-mono">Ref: {editingTx.referenceNo}</span>
                     </>
                   )}
                 </div>
+                <div className="mt-1.5 break-all font-mono text-[11px] text-muted-foreground">
+                  {editingTx.originalNarration}
+                </div>
               </div>
 
+              {/* 1. Transaction Description */}
               <div className="space-y-1.5">
-                <Label htmlFor="edit-benef">Beneficiary / Merchant</Label>
-                <Input
-                  id="edit-benef"
-                  value={editBenef}
-                  onChange={(e) => setEditBenef(e.target.value)}
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <Label htmlFor="edit-desc">Display Description</Label>
+                <Label htmlFor="edit-desc">Transaction Description</Label>
                 <Input
                   id="edit-desc"
                   value={editDesc}
                   onChange={(e) => setEditDesc(e.target.value)}
+                  placeholder="Short readable description"
                 />
               </div>
 
+              {/* 2. Debit / Credit Amount */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="edit-direction">Debit / Credit</Label>
+                  <SelectNative
+                    id="edit-direction"
+                    value={editDirection}
+                    onChange={(e) => setEditDirection(e.target.value as 'debit' | 'credit')}
+                  >
+                    <option value="debit">Debit (Money Out)</option>
+                    <option value="credit">Credit (Money In)</option>
+                  </SelectNative>
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="edit-amount">Amount (₹)</Label>
+                  <Input
+                    id="edit-amount"
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={editAmount}
+                    onChange={(e) => setEditAmount(e.target.value)}
+                    className="font-mono tabular-nums"
+                    required
+                  />
+                </div>
+              </div>
+
+              {/* 3. Person / Merchant (Beneficiary) */}
               <div className="space-y-1.5">
-                <Label htmlFor="edit-classification">Financial Classification *</Label>
+                <Label htmlFor="edit-benef">Person / Merchant</Label>
+                <Input
+                  id="edit-benef"
+                  list="banklens-entity-suggestions"
+                  value={editBenef}
+                  onChange={(e) => setEditBenef(e.target.value)}
+                  placeholder="Who received or sent this money?"
+                />
+                {entitySuggestions.length > 0 && (
+                  <datalist id="banklens-entity-suggestions">
+                    {entitySuggestions.map((name) => (
+                      <option key={name} value={name} />
+                    ))}
+                  </datalist>
+                )}
+              </div>
+
+              {/* 4. Financial Treatment (Required) */}
+              <div className="space-y-1.5">
+                <Label htmlFor="edit-classification">Financial Treatment *</Label>
                 <SelectNative
                   id="edit-classification"
                   value={editClassification}
-                  onChange={(e) => setEditClassification(e.target.value as FinancialClassification)}
+                  onChange={(e) =>
+                    setEditClassification(e.target.value as FinancialClassification)
+                  }
+                  required
                 >
                   {FINANCIAL_CLASSIFICATIONS.map((c) => (
                     <option key={c.id} value={c.id}>
@@ -1128,30 +1399,34 @@ export function TransactionsPage({
                 </p>
               </div>
 
+              {/* Optional Loan Link (shown only for loan classifications when loans exist) */}
               {(editClassification === 'money_lent' ||
                 editClassification === 'loan_principal_recovered' ||
                 editClassification === 'loan_interest_received') &&
                 loans.length > 0 && (
                   <div className="space-y-3 rounded-md border border-border bg-secondary/25 p-3">
                     <div className="space-y-1.5">
-                      <Label htmlFor="edit-loan-link">Link to Tracked Loan (Optional)</Label>
+                      <Label htmlFor="edit-loan-link" className="text-xs">
+                        Link to Tracked Loan (Optional)
+                      </Label>
                       <SelectNative
                         id="edit-loan-link"
                         value={editLoanId}
                         onChange={(e) => setEditLoanId(e.target.value)}
                         className="text-xs"
                       >
-                        <option value="">— Not linked to a specific loan record —</option>
+                        <option value="">Not linked to a specific loan record</option>
                         {loans.map((l) => (
                           <option key={l.id} value={l.id}>
-                            {l.borrowerName} · Lent {formatINR(l.principalAmount, false)} ({formatDateDisplay(l.dateLent)})
+                            {l.borrowerName} · Lent {formatINR(l.principalAmount, false)} (
+                            {formatDateDisplay(l.dateLent)})
                           </option>
                         ))}
                       </SelectNative>
                     </div>
                     {editClassification === 'loan_principal_recovered' &&
                       editLoanId &&
-                      editingTx.credit > 0 && (
+                      editDirection === 'credit' && (
                         <div className="grid grid-cols-2 gap-3">
                           <div className="space-y-1">
                             <Label htmlFor="edit-repay-principal" className="text-xs">
@@ -1164,7 +1439,7 @@ export function TransactionsPage({
                               min="0"
                               value={editRepayPrincipal}
                               onChange={(e) => setEditRepayPrincipal(e.target.value)}
-                              className="h-8 font-mono text-xs"
+                              className="h-8 font-mono text-xs tabular-nums"
                             />
                           </div>
                           <div className="space-y-1">
@@ -1178,7 +1453,7 @@ export function TransactionsPage({
                               min="0"
                               value={editRepayInterest}
                               onChange={(e) => setEditRepayInterest(e.target.value)}
-                              className="h-8 font-mono text-xs"
+                              className="h-8 font-mono text-xs tabular-nums"
                             />
                           </div>
                         </div>
@@ -1186,49 +1461,49 @@ export function TransactionsPage({
                   </div>
                 )}
 
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div className="space-y-1.5">
-                  <Label htmlFor="edit-cat">Category</Label>
-                  <SelectNative
-                    id="edit-cat"
-                    value={editCatId}
-                    onChange={(e) => {
-                      setEditCatId(e.target.value);
-                      setEditSubcat('');
-                    }}
-                  >
-                    <option value="">Uncategorized</option>
-                    {categories.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name}
-                      </option>
-                    ))}
-                  </SelectNative>
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="edit-subcat">Subcategory</Label>
-                  <SelectNative
-                    id="edit-subcat"
-                    value={editSubcat}
-                    onChange={(e) => setEditSubcat(e.target.value)}
-                  >
-                    <option value="">None</option>
-                    {(editingCategoryObj?.subcategories || []).map((s) => (
-                      <option key={s} value={s}>
-                        {s}
-                      </option>
-                    ))}
-                  </SelectNative>
-                </div>
+              {/* 5. Expense / Income Category (Optional, Smart Suggestions driven by Financial Treatment) */}
+              <div className="space-y-2.5">
+                <SmartCategoryPicker
+                  id="edit-cat"
+                  label="Expense / Income Category (Optional)"
+                  classification={editClassification}
+                  categories={categories}
+                  value={editCatId}
+                  onChange={(nextId) => {
+                    setEditCatId(nextId);
+                    setEditSubcat('');
+                  }}
+                />
+                {editingCategoryObj && editingCategoryObj.subcategories.length > 0 && (
+                  <div className="space-y-1">
+                    <Label htmlFor="edit-subcat" className="text-xs text-muted-foreground">
+                      Subcategory (Optional)
+                    </Label>
+                    <SelectNative
+                      id="edit-subcat"
+                      value={editSubcat}
+                      onChange={(e) => setEditSubcat(e.target.value)}
+                      className="h-8 text-xs"
+                    >
+                      <option value="">None</option>
+                      {editingCategoryObj.subcategories.map((s) => (
+                        <option key={s} value={s}>
+                          {s}
+                        </option>
+                      ))}
+                    </SelectNative>
+                  </div>
+                )}
               </div>
 
+              {/* 6. Notes */}
               <div className="space-y-1.5">
-                <Label htmlFor="edit-notes">Notes</Label>
+                <Label htmlFor="edit-notes">Notes (Optional)</Label>
                 <Textarea
                   id="edit-notes"
                   value={editNotes}
                   onChange={(e) => setEditNotes(e.target.value)}
-                  placeholder="Add personal memo, reimbursement detail, or tax tag..."
+                  placeholder="Add personal memo, loan terms, or reimbursement detail..."
                 />
               </div>
 
@@ -1237,20 +1512,29 @@ export function TransactionsPage({
                   type="button"
                   variant="ghost"
                   size="sm"
+                  className="whitespace-nowrap"
                   onClick={() => {
                     const target = editingTx;
+                    const cls = editClassification;
+                    const cat = editCatId;
                     setEditingTx(null);
-                    if (target) setSmartCatTx(target);
+                    if (target) {
+                      setBulkClassifyTarget({
+                        tx: target,
+                        classification: cls,
+                        categoryId: cat,
+                      });
+                    }
                   }}
                 >
-                  <Tags className="h-3.5 w-3.5" />
-                  Smart Bulk Categorize
+                  <Layers className="h-3.5 w-3.5" />
+                  Bulk Similar &amp; Rule
                 </Button>
                 <div className="flex items-center gap-2">
                   <Button type="button" variant="outline" onClick={() => setEditingTx(null)}>
                     Cancel
                   </Button>
-                  <Button type="submit">Save Transaction</Button>
+                  <Button type="submit">Save Changes</Button>
                 </div>
               </DialogFooter>
             </form>

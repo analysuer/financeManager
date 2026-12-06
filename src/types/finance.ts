@@ -177,6 +177,7 @@ export interface CategorizationRule {
   matchType: RuleMatchType;
   pattern: string;
   transactionDirection: 'all' | 'debit' | 'credit';
+  classification?: FinancialClassification;
   categoryId: string;
   subcategory?: string;
   confidence: 'high' | 'review';

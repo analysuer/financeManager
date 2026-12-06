@@ -11,7 +11,9 @@ import {
   previewRuleMatches,
   suggestRuleDraftFromTransaction,
 } from '../lib/engine/categorizationEngine';
+import { getEffectiveClassification } from '../lib/engine/accountingEngine';
 import { formatDateDisplay, formatINR } from '../lib/utils';
+import { SmartCategoryPicker } from './SmartCategoryPicker';
 import {
   Dialog,
   DialogContent,
@@ -298,40 +300,39 @@ export function SmartCategorizeModal({
           </div>
         </div>
 
-        {/* Category & Subcategory Picker */}
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <div className="space-y-1.5">
-            <Label htmlFor="smart-cat-select">Category</Label>
-            <SelectNative
-              id="smart-cat-select"
-              value={categoryId}
-              onChange={(e) => {
-                setCategoryId(e.target.value);
-                setSubcategory('');
-              }}
-            >
-              {categories.map((cat) => (
-                <option key={cat.id} value={cat.id}>
-                  {cat.name}
-                </option>
-              ))}
-            </SelectNative>
-          </div>
-          <div className="space-y-1.5">
-            <Label htmlFor="smart-subcat-select">Subcategory (Optional)</Label>
-            <SelectNative
-              id="smart-subcat-select"
-              value={subcategory}
-              onChange={(e) => setSubcategory(e.target.value)}
-            >
-              <option value="">None</option>
-              {(selectedCategory?.subcategories || []).map((sub) => (
-                <option key={sub} value={sub}>
-                  {sub}
-                </option>
-              ))}
-            </SelectNative>
-          </div>
+        {/* Category & Subcategory Picker (Smart suggestions driven by Financial Treatment) */}
+        <div className="space-y-3">
+          <SmartCategoryPicker
+            id="smart-cat-select"
+            label="Expense / Income Category"
+            classification={getEffectiveClassification(transaction)}
+            categories={categories}
+            value={categoryId}
+            onChange={(nextId) => {
+              setCategoryId(nextId);
+              setSubcategory('');
+            }}
+          />
+          {selectedCategory && selectedCategory.subcategories.length > 0 && (
+            <div className="space-y-1">
+              <Label htmlFor="smart-subcat-select" className="text-xs text-muted-foreground">
+                Subcategory (Optional)
+              </Label>
+              <SelectNative
+                id="smart-subcat-select"
+                value={subcategory}
+                onChange={(e) => setSubcategory(e.target.value)}
+                className="h-8 text-xs"
+              >
+                <option value="">None</option>
+                {selectedCategory.subcategories.map((sub) => (
+                  <option key={sub} value={sub}>
+                    {sub}
+                  </option>
+                ))}
+              </SelectNative>
+            </div>
+          )}
         </div>
 
         {/* Scope Choice: 3 required options */}

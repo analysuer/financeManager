@@ -58,6 +58,7 @@ export async function updateTransactionClassification(
     loanId?: string | null;
     loanRepaymentPrincipal?: number;
     loanRepaymentInterest?: number;
+    categoryId?: string | null;
     reason?: string;
   }
 ): Promise<void> {
@@ -82,11 +83,29 @@ export async function updateTransactionClassification(
   if (options?.loanRepaymentInterest !== undefined) {
     patch.loanRepaymentInterest = options.loanRepaymentInterest;
   }
-  if (classification === 'internal_transfer' && !tx.categoryId) {
-    patch.categoryId = 'cat_transfer';
-  }
-  if (classification === 'bank_charges' && !tx.categoryId) {
-    patch.categoryId = 'cat_charges';
+  if (options?.categoryId !== undefined) {
+    if (options.categoryId) {
+      patch.categoryId = options.categoryId;
+      patch.categoryConfidence = 'manual';
+      patch.confidenceScore = 100;
+      patch.matchReason = 'Assigned with financial treatment';
+      patch.suggestedCategoryId = undefined;
+      patch.suggestedRuleId = undefined;
+    } else {
+      patch.categoryId = undefined;
+      patch.subcategory = undefined;
+      patch.categoryConfidence = 'uncategorized';
+      patch.confidenceScore = undefined;
+      patch.suggestedCategoryId = undefined;
+      patch.suggestedRuleId = undefined;
+    }
+  } else {
+    if (classification === 'internal_transfer' && !tx.categoryId) {
+      patch.categoryId = 'cat_transfer';
+    }
+    if (classification === 'bank_charges' && !tx.categoryId) {
+      patch.categoryId = 'cat_charges';
+    }
   }
 
   await db.transactions.update(txId, patch);
@@ -94,23 +113,34 @@ export async function updateTransactionClassification(
 
 /**
  * Bulk reclassifies multiple transactions as user-approved ('manual').
+ * Optionally applies a category if explicitly provided by the user (never required).
  */
 export async function bulkUpdateTransactionClassification(
   txIds: string[],
-  classification: FinancialClassification
+  classification: FinancialClassification,
+  options?: { categoryId?: string; reason?: string }
 ): Promise<number> {
   if (txIds.length === 0) return 0;
   const isTransfer = classification === 'internal_transfer';
 
   await db.transaction('rw', [db.transactions], async () => {
     for (const id of txIds) {
-      await db.transactions.update(id, {
+      const patch: Partial<Transaction> = {
         classification,
         classificationStatus: 'manual',
         suggestedClassification: undefined,
-        classificationReason: 'Bulk classified by user',
+        classificationReason: options?.reason || 'Bulk classified by user',
         isInternalTransfer: isTransfer,
-      });
+      };
+      if (options?.categoryId) {
+        patch.categoryId = options.categoryId;
+        patch.categoryConfidence = 'manual';
+        patch.confidenceScore = 100;
+        patch.matchReason = 'Bulk assigned with financial treatment';
+        patch.suggestedCategoryId = undefined;
+        patch.suggestedRuleId = undefined;
+      }
+      await db.transactions.update(id, patch);
     }
   });
 
