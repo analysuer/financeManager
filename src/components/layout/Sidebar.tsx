@@ -5,6 +5,7 @@ import {
   Building2,
   Database,
   FileUp,
+  HandCoins,
   LayoutDashboard,
   ListOrdered,
   Tags,
@@ -23,6 +24,8 @@ interface SidebarProps {
     reviewQueue: number;
     pendingTransfers: number;
     accounts: number;
+    activeLoans?: number;
+    classificationReview?: number;
   };
   mobileOpen: boolean;
   onCloseMobile: () => void;
@@ -37,6 +40,7 @@ const NAV_ITEMS: Array<{
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, group: 'overview' },
   { id: 'transactions', label: 'All Transactions', icon: ListOrdered, group: 'overview' },
   { id: 'import', label: 'Import Statements', icon: FileUp, group: 'overview' },
+  { id: 'loans', label: 'Loans & Receivables', icon: HandCoins, group: 'manage' },
   { id: 'accounts', label: 'Bank Accounts', icon: Building2, group: 'manage' },
   { id: 'categories', label: 'Categories & Rules', icon: Tags, group: 'manage' },
   { id: 'people', label: 'People & Merchants', icon: Users, group: 'manage' },
@@ -53,7 +57,11 @@ export function Sidebar({
   onCloseMobile,
 }: SidebarProps) {
   const getCountForItem = (id: NavPage): number | undefined => {
-    if (id === 'transactions' && counts.uncategorized > 0) return counts.uncategorized;
+    if (id === 'transactions') {
+      const pending = (counts.classificationReview || 0) || counts.uncategorized;
+      return pending > 0 ? pending : undefined;
+    }
+    if (id === 'loans' && counts.activeLoans && counts.activeLoans > 0) return counts.activeLoans;
     if (id === 'categories' && counts.reviewQueue > 0) return counts.reviewQueue;
     if (id === 'transfers' && counts.pendingTransfers > 0) return counts.pendingTransfers;
     return undefined;

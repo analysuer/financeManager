@@ -1,6 +1,7 @@
 export type NavPage =
   | 'dashboard'
   | 'transactions'
+  | 'loans'
   | 'import'
   | 'accounts'
   | 'categories'
@@ -60,6 +61,23 @@ export type TransactionType =
 
 export type CategoryConfidence = 'manual' | 'high' | 'review' | 'uncategorized';
 
+export type FinancialClassification =
+  | 'capital_introduced'
+  | 'internal_transfer'
+  | 'money_lent'
+  | 'loan_principal_recovered'
+  | 'loan_interest_received'
+  | 'actual_income'
+  | 'actual_expense'
+  | 'money_borrowed'
+  | 'loan_principal_repaid'
+  | 'investment'
+  | 'investment_redemption'
+  | 'bank_charges'
+  | 'unclassified';
+
+export type ClassificationStatus = 'manual' | 'auto' | 'review';
+
 export interface Transaction {
   id: string;
   accountId: string;
@@ -77,6 +95,13 @@ export interface Transaction {
   credit: number;
   balance?: number;
   transactionType: TransactionType;
+  classification?: FinancialClassification;
+  classificationStatus?: ClassificationStatus;
+  suggestedClassification?: FinancialClassification;
+  classificationReason?: string;
+  loanId?: string;
+  loanRepaymentPrincipal?: number;
+  loanRepaymentInterest?: number;
   categoryId?: string;
   subcategory?: string;
   categoryConfidence: CategoryConfidence;
@@ -89,6 +114,40 @@ export interface Transaction {
   notes?: string;
   dedupeHash: string;
   importBatchId?: string;
+  isDemo: boolean;
+  createdAt: string;
+}
+
+export type LoanStatus = 'active' | 'partially_repaid' | 'settled' | 'written_off';
+
+export interface LoanRecord {
+  id: string;
+  borrowerName: string;
+  entityId?: string;
+  principalAmount: number;
+  dateLent: string; // YYYY-MM-DD
+  sourceAccountId?: string;
+  sourceBankName?: string;
+  disbursementTxId?: string;
+  referenceNo?: string;
+  interestRatePct?: number;
+  status: LoanStatus;
+  notes?: string;
+  isDemo: boolean;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface LoanRepayment {
+  id: string;
+  loanId: string;
+  transactionId?: string;
+  date: string; // YYYY-MM-DD
+  principalAmount: number;
+  interestAmount: number;
+  accountId?: string;
+  referenceNo?: string;
+  notes?: string;
   isDemo: boolean;
   createdAt: string;
 }
@@ -206,6 +265,7 @@ export interface TransactionFilterState {
   bankName: string; // 'all' or bankName
   direction: 'all' | 'debit' | 'credit';
   categoryId: string; // 'all' | 'uncategorized' | 'review' | categoryId
+  classification?: string; // 'all' | 'review_classification' | FinancialClassification
   search: string;
   entityId: string; // 'all' or entityId
   groupId?: string; // 'all' or ContactGroup id
@@ -301,6 +361,8 @@ export interface BankLensBackup {
     entities: Entity[];
     contactGroups?: ContactGroup[];
     entityMergeHistory?: EntityMergeRecord[];
+    loans?: LoanRecord[];
+    loanRepayments?: LoanRepayment[];
     transferSuggestions: TransferSuggestion[];
     importBatches: ImportBatch[];
   };

@@ -23,6 +23,7 @@ import type {
   ContactGroup,
   Entity,
   ImportBatch,
+  LoanRecord,
   Transaction,
 } from '../types/finance';
 import {
@@ -50,6 +51,7 @@ interface SettingsBackupPageProps {
   rules: CategorizationRule[];
   entities: Entity[];
   contactGroups?: ContactGroup[];
+  loans?: LoanRecord[];
   importBatches: ImportBatch[];
   isDemoMode: boolean;
 }
@@ -61,6 +63,7 @@ export function SettingsBackupPage({
   rules,
   entities,
   contactGroups = [],
+  loans = [],
   importBatches,
   isDemoMode,
 }: SettingsBackupPageProps) {
@@ -145,15 +148,16 @@ export function SettingsBackupPage({
           <PWAInstallButton />
         </CardHeader>
         <CardContent>
-          <div className="grid grid-cols-2 divide-y divide-border rounded-md border border-border bg-secondary/20 sm:grid-cols-4 lg:grid-cols-7 lg:divide-x lg:divide-y-0">
+          <div className="grid grid-cols-2 divide-y divide-border rounded-md border border-border bg-secondary/20 sm:grid-cols-4 lg:grid-cols-8 lg:divide-x lg:divide-y-0">
             {[
               { label: 'Accounts', val: accounts.length },
               { label: 'Transactions', val: transactions.length },
+              { label: 'Loans', val: loans.length },
               { label: 'Categories', val: categories.length },
               { label: 'Rules', val: rules.length },
-              { label: 'People & Merchants', val: entities.length },
-              { label: 'Contact Groups', val: contactGroups.length },
-              { label: 'Import Batches', val: importBatches.length },
+              { label: 'Beneficiaries', val: entities.length },
+              { label: 'Groups', val: contactGroups.length },
+              { label: 'Imports', val: importBatches.length },
             ].map((stat) => (
               <div key={stat.label} className="p-3.5 text-center">
                 <div className="font-mono text-lg font-semibold tabular-nums text-foreground">
@@ -172,7 +176,7 @@ export function SettingsBackupPage({
           <CardHeader>
             <CardTitle>Full Application Backup &amp; Restore</CardTitle>
             <CardDescription>
-              Export or restore your entire BankLens workspace (accounts, transactions, rules, categories, beneficiary aliases, family groups, and merge history) as a portable JSON file.
+              Export or restore your entire BankLens workspace (accounts, transactions, classifications, loans, repayments, rules, categories, beneficiary aliases, family groups, and merge history) as a portable JSON file.
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-wrap items-center gap-3">

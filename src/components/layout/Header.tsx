@@ -19,6 +19,7 @@ interface HeaderProps {
 const PAGE_TITLES: Record<NavPage, string> = {
   dashboard: 'Dashboard',
   transactions: 'All Transactions',
+  loans: 'Loans & Receivables',
   import: 'Import Statements',
   accounts: 'Bank Accounts',
   categories: 'Categories & Rules',

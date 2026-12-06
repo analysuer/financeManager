@@ -47,6 +47,7 @@ import { computeDedupeHash, parseNarration } from '../lib/parser/narrationParser
 import { evaluateRulesForTransaction } from '../lib/engine/categorizationEngine';
 import { doesTransactionMatchEntity } from '../lib/engine/entityEngine';
 import { detectInternalTransfers } from '../lib/engine/transferDetector';
+import { inferTransactionClassification } from '../lib/engine/accountingEngine';
 import { downloadBlob, formatINR, generateId } from '../lib/utils';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
 import { Button } from '../components/ui/button';
@@ -774,6 +775,13 @@ export function ImportPage({
             tx.matchReason = `Matched tracked entity "${matchedEntity.name}"`;
           }
         }
+
+        // Infer conservative financial classification (never assumes credit=income or peer debit=expense)
+        const inferredCls = inferTransactionClassification(tx);
+        tx.classification = inferredCls.classification;
+        tx.classificationStatus = inferredCls.classificationStatus;
+        tx.suggestedClassification = inferredCls.suggestedClassification;
+        tx.classificationReason = inferredCls.classificationReason;
 
         if (row.suggestedRuleId && (tx.categoryConfidence === 'high' || tx.categoryConfidence === 'review')) {
           ruleHitIncrements.set(

@@ -6,12 +6,14 @@ import { registerSW } from 'virtual:pwa-register';
 import { clearDemoDataOnly, db } from './db/database';
 import { seedDemoDatasetIfFresh } from './db/demoData';
 import type { NavPage, TransactionFilterState } from './types/finance';
+import { migrateExistingTransactionClassifications } from './lib/engine/loanEngine';
 import { isReviewQueueTx, isUncategorizedTx } from './lib/utils';
 import { Sidebar } from './components/layout/Sidebar';
 import { Header } from './components/layout/Header';
 import { OfflineNoticeBanner } from './components/PWAControls';
 import { DashboardPage } from './pages/DashboardPage';
 import { TransactionsPage } from './pages/TransactionsPage';
+import { LoansPage } from './pages/LoansPage';
 import { ImportPage } from './pages/ImportPage';
 import { AccountsPage } from './pages/AccountsPage';
 import { CategoriesRulesPage } from './pages/CategoriesRulesPage';
@@ -26,6 +28,7 @@ const DEFAULT_FILTERS: TransactionFilterState = {
   bankName: 'all',
   direction: 'all',
   categoryId: 'all',
+  classification: 'all',
   search: '',
   entityId: 'all',
   groupId: 'all',
@@ -73,10 +76,11 @@ export default function App() {
     }
   }, []);
 
-  // Initialize IndexedDB & seed realistic demo data only on first fresh launch
+  // Initialize IndexedDB, seed demo data if fresh, and safely migrate legacy classifications
   useEffect(() => {
     let mounted = true;
     seedDemoDatasetIfFresh()
+      .then(() => migrateExistingTransactionClassifications())
       .catch((err) => {
         console.error('Database initialization error:', err);
       })
@@ -96,6 +100,8 @@ export default function App() {
   const entities = useLiveQuery(() => db.entities.toArray(), [], []);
   const contactGroups = useLiveQuery(() => db.contactGroups.toArray(), [], []);
   const mergeHistory = useLiveQuery(() => db.entityMergeHistory.toArray(), [], []);
+  const loans = useLiveQuery(() => db.loans.toArray(), [], []);
+  const loanRepayments = useLiveQuery(() => db.loanRepayments.toArray(), [], []);
   const transferSuggestions = useLiveQuery(() => db.transferSuggestions.toArray(), [], []);
   const importBatches = useLiveQuery(() => db.importBatches.toArray(), [], []);
   const modeRecord = useLiveQuery(() => db.appMeta.get('mode'), []);
@@ -124,18 +130,25 @@ export default function App() {
   const sidebarCounts = useMemo(() => {
     let uncategorized = 0;
     let reviewQueue = 0;
+    let classificationReview = 0;
     for (const tx of transactions) {
       if (isReviewQueueTx(tx)) reviewQueue++;
       else if (isUncategorizedTx(tx)) uncategorized++;
+      if (tx.classificationStatus === 'review') classificationReview++;
     }
     const pendingTransfers = transferSuggestions.filter((s) => s.status === 'pending').length;
+    const activeLoans = loans.filter(
+      (l) => l.status === 'active' || l.status === 'partially_repaid'
+    ).length;
     return {
       uncategorized,
       reviewQueue,
       pendingTransfers,
       accounts: accounts.length,
+      activeLoans,
+      classificationReview,
     };
-  }, [transactions, transferSuggestions, accounts.length]);
+  }, [transactions, transferSuggestions, loans, accounts.length]);
 
   const handleGlobalAccountChange = (accId: string) => {
     setSelectedAccountId(accId);
@@ -242,6 +255,8 @@ export default function App() {
                 transactions={transactions}
                 categories={categories}
                 entities={entities}
+                loans={loans}
+                loanRepayments={loanRepayments}
                 selectedAccountId={selectedAccountId}
                 onNavigate={setActivePage}
                 onDrillDown={handleDrillDown}
@@ -255,11 +270,24 @@ export default function App() {
                 categories={categories}
                 entities={entities}
                 contactGroups={contactGroups}
+                loans={loans}
                 filters={txFilters}
                 onChangeFilters={setTxFilters}
                 onResetFilters={() =>
                   setTxFilters({ ...DEFAULT_FILTERS, accountId: selectedAccountId })
                 }
+              />
+            )}
+
+            {activePage === 'loans' && (
+              <LoansPage
+                accounts={accounts}
+                transactions={transactions}
+                entities={entities}
+                loans={loans}
+                loanRepayments={loanRepayments}
+                isDemoMode={isDemoMode}
+                onDrillDown={handleDrillDown}
               />
             )}
 
@@ -300,6 +328,8 @@ export default function App() {
                 contactGroups={contactGroups}
                 mergeHistory={mergeHistory}
                 dismissedDuplicatePairs={dismissedDuplicatePairs}
+                loans={loans}
+                loanRepayments={loanRepayments}
                 isDemoMode={isDemoMode}
                 onDrillDown={handleDrillDown}
               />
@@ -332,6 +362,7 @@ export default function App() {
                 rules={rules}
                 entities={entities}
                 contactGroups={contactGroups}
+                loans={loans}
                 importBatches={importBatches}
                 isDemoMode={isDemoMode}
               />

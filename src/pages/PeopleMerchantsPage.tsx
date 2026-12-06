@@ -35,9 +35,16 @@ import type {
   ContactGroup,
   Entity,
   EntityMergeRecord,
+  LoanRecord,
+  LoanRepayment,
   Transaction,
   TransactionFilterState,
 } from '../types/finance';
+import {
+  computeBorrowerConsolidatedLoans,
+  getTransactionActualExpense,
+  getTransactionActualIncome,
+} from '../lib/engine/accountingEngine';
 import {
   assignEntityToGroup,
   clearDismissedDuplicatePairs,
@@ -80,6 +87,8 @@ interface PeopleMerchantsPageProps {
   contactGroups: ContactGroup[];
   mergeHistory: EntityMergeRecord[];
   dismissedDuplicatePairs: Set<string>;
+  loans?: LoanRecord[];
+  loanRepayments?: LoanRepayment[];
   isDemoMode: boolean;
   onDrillDown: (partialFilter: Partial<TransactionFilterState>) => void;
 }
@@ -95,6 +104,8 @@ export function PeopleMerchantsPage({
   contactGroups,
   mergeHistory,
   dismissedDuplicatePairs,
+  loans = [],
+  loanRepayments = [],
   isDemoMode,
   onDrillDown,
 }: PeopleMerchantsPageProps) {
@@ -266,6 +277,34 @@ export function PeopleMerchantsPage({
     () => entityMetricsList.find((m) => m.entity.id === selectedEntityId) || null,
     [entityMetricsList, selectedEntityId]
   );
+
+  const selectedEntityAccounting = useMemo(() => {
+    if (!selectedMetrics) return null;
+    let actualExpense = 0;
+    let actualIncome = 0;
+    for (const tx of selectedMetrics.transactions) {
+      actualExpense += getTransactionActualExpense(tx);
+      actualIncome += getTransactionActualIncome(tx);
+    }
+    const borrowerGroups = computeBorrowerConsolidatedLoans(
+      loans,
+      loanRepayments,
+      transactions,
+      entities
+    );
+    const matchingBorrower = borrowerGroups.find(
+      (b) =>
+        b.entityId === selectedMetrics.entity.id ||
+        b.borrowerName.toLowerCase() === selectedMetrics.entity.name.toLowerCase()
+    );
+    return {
+      actualExpense,
+      actualIncome,
+      totalLent: matchingBorrower?.totalLent || 0,
+      outstandingLoan: matchingBorrower?.totalOutstandingPrincipal || 0,
+      loanInterestEarned: matchingBorrower?.totalInterestReceived || 0,
+    };
+  }, [selectedMetrics, loans, loanRepayments, transactions, entities]);
 
   const selectedUnlinked = useMemo(
     () =>
@@ -1100,6 +1139,40 @@ export function PeopleMerchantsPage({
                       )}
                     </div>
                   </div>
+
+                  {/* Personal Ledger Classification Breakdown (Actual Expense, Income, Loan Receivables) */}
+                  {selectedEntityAccounting && (
+                    <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 border-t border-border bg-secondary/25 px-4 py-2.5 text-xs">
+                      <span className="text-muted-foreground">
+                        Actual Expense:{' '}
+                        <strong className="font-mono tabular-nums text-foreground">
+                          {formatINR(selectedEntityAccounting.actualExpense)}
+                        </strong>
+                      </span>
+                      <span className="text-muted-foreground">
+                        Actual Income:{' '}
+                        <strong className="font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                          {formatINR(selectedEntityAccounting.actualIncome)}
+                        </strong>
+                      </span>
+                      {selectedEntityAccounting.totalLent > 0 && (
+                        <>
+                          <span className="text-muted-foreground">
+                            Loans Lent:{' '}
+                            <strong className="font-mono tabular-nums text-foreground">
+                              {formatINR(selectedEntityAccounting.totalLent)}
+                            </strong>
+                          </span>
+                          <span className="text-muted-foreground">
+                            Outstanding Receivable:{' '}
+                            <strong className="font-mono tabular-nums text-primary">
+                              {formatINR(selectedEntityAccounting.outstandingLoan)}
+                            </strong>
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  )}
                 </Card>
 
                 {/* Monthly / Yearly Payment Trend Chart */}

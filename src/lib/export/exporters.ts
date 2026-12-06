@@ -3,6 +3,7 @@ import * as XLSX from 'xlsx';
 import type { BankAccount, Category, Entity, Transaction } from '../../types/finance';
 import { exportFullBackup } from '../../db/database';
 import { resolveTransactionEntity } from '../engine/beneficiaryCore';
+import { getClassificationLabel, getEffectiveClassification } from '../engine/accountingEngine';
 import { downloadBlob } from '../utils';
 
 function buildExportRows(
@@ -31,6 +32,7 @@ function buildExportRows(
       Debit: tx.debit || 0,
       Credit: tx.credit || 0,
       Balance: tx.balance ?? '',
+      'Financial Classification': getClassificationLabel(getEffectiveClassification(tx)),
       Category: cat?.name || 'Uncategorized',
       Subcategory: tx.subcategory || '',
       'Transaction Type': tx.transactionType,

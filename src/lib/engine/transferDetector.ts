@@ -134,6 +134,10 @@ export async function confirmInternalTransfer(suggestionId: string): Promise<voi
     await db.transactions.update(suggestion.debitTxId, {
       isInternalTransfer: true,
       transferPairId: pairId,
+      classification: 'internal_transfer',
+      classificationStatus: 'manual',
+      suggestedClassification: undefined,
+      classificationReason: 'Confirmed internal transfer between own accounts',
       categoryId: 'cat_transfer',
       subcategory: 'Self Account Transfer',
       categoryConfidence: 'manual',
@@ -145,6 +149,10 @@ export async function confirmInternalTransfer(suggestionId: string): Promise<voi
     await db.transactions.update(suggestion.creditTxId, {
       isInternalTransfer: true,
       transferPairId: pairId,
+      classification: 'internal_transfer',
+      classificationStatus: 'manual',
+      suggestedClassification: undefined,
+      classificationReason: 'Confirmed internal transfer between own accounts',
       categoryId: 'cat_transfer',
       subcategory: 'Self Account Transfer',
       categoryConfidence: 'manual',
@@ -169,6 +177,10 @@ export async function undoConfirmedTransfer(suggestionId: string): Promise<void>
     const resetPatch = {
       isInternalTransfer: false,
       transferPairId: undefined,
+      classification: 'unclassified' as const,
+      classificationStatus: 'review' as const,
+      suggestedClassification: undefined,
+      classificationReason: 'Reverted from internal transfer — review classification',
       categoryId: undefined,
       subcategory: undefined,
       categoryConfidence: 'uncategorized' as const,

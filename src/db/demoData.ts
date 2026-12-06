@@ -2,11 +2,16 @@ import { db, DEFAULT_CATEGORIES } from './database';
 import type {
   BankAccount,
   CategorizationRule,
+  ClassificationStatus,
   Entity,
+  FinancialClassification,
+  LoanRecord,
+  LoanRepayment,
   Transaction,
   TransferSuggestion,
 } from '../types/finance';
 import { computeDedupeHash, parseNarration } from '../lib/parser/narrationParser';
+import { inferTransactionClassification } from '../lib/engine/accountingEngine';
 
 function dateOffset(monthsAgo: number, dayOfMonth: number): string {
   const now = new Date();
@@ -253,6 +258,8 @@ export async function loadDemoDataset(): Promise<void> {
 
   const transactions: Transaction[] = [];
   const transferSuggestions: TransferSuggestion[] = [];
+  const demoLoans: LoanRecord[] = [];
+  const demoRepayments: LoanRepayment[] = [];
 
   let txSeq = 1;
   const pushTx = (cfg: {
@@ -273,6 +280,12 @@ export async function loadDemoDataset(): Promise<void> {
     entityId?: string;
     isInternalTransfer?: boolean;
     transferPairId?: string;
+    classification?: FinancialClassification;
+    classificationStatus?: ClassificationStatus;
+    classificationReason?: string;
+    loanId?: string;
+    loanRepaymentPrincipal?: number;
+    loanRepaymentInterest?: number;
     notes?: string;
   }) => {
     const parsed = parseNarration(cfg.originalNarration);
@@ -290,7 +303,7 @@ export async function loadDemoDataset(): Promise<void> {
 
     const resolvedConfidence = cfg.categoryConfidence ?? (cfg.categoryId ? 'high' : 'uncategorized');
 
-    transactions.push({
+    const baseTx: Transaction = {
       id,
       accountId: cfg.accountId,
       bankName: cfg.bankName,
@@ -316,11 +329,28 @@ export async function loadDemoDataset(): Promise<void> {
       suggestedRuleId: cfg.suggestedRuleId,
       isInternalTransfer: cfg.isInternalTransfer ?? false,
       transferPairId: cfg.transferPairId,
+      loanId: cfg.loanId,
+      loanRepaymentPrincipal: cfg.loanRepaymentPrincipal,
+      loanRepaymentInterest: cfg.loanRepaymentInterest,
       notes: cfg.notes,
       dedupeHash,
       isDemo: true,
       createdAt: nowIso,
-    });
+    };
+
+    if (cfg.classification) {
+      baseTx.classification = cfg.classification;
+      baseTx.classificationStatus = cfg.classificationStatus ?? 'manual';
+      baseTx.classificationReason = cfg.classificationReason ?? 'Sample ledger classification';
+    } else {
+      const inferred = inferTransactionClassification(baseTx);
+      baseTx.classification = inferred.classification;
+      baseTx.classificationStatus = inferred.classificationStatus;
+      baseTx.suggestedClassification = inferred.suggestedClassification;
+      baseTx.classificationReason = inferred.classificationReason;
+    }
+
+    transactions.push(baseTx);
   };
 
   // Generate 6 months of realistic Indian multi-bank transactions
@@ -678,6 +708,149 @@ export async function loadDemoDataset(): Promise<void> {
     categoryConfidence: 'uncategorized',
   });
 
+  // --- Personal Ledger Demo: Capital Introduced & Tracked Personal Loans ---
+  // 1. Existing Personal Capital Introduced (NEVER counted as income)
+  pushTx({
+    id: 'tx_demo_capital_01',
+    accountId: 'acc_demo_hdfc',
+    bankName: 'HDFC Bank',
+    date: dateOffset(5, 2),
+    originalNarration: 'NEFT CR-SELF PERSONAL CORPUS-CAPITAL INTRODUCED-HDFCN260001122',
+    credit: 250000,
+    classification: 'capital_introduced',
+    classificationStatus: 'manual',
+    classificationReason: 'Personal capital introduced (excluded from Actual Income)',
+    notes: 'Existing personal savings moved into HDFC account',
+  });
+
+  // 2. Loan 1: ₹50,000 lent to Rahul Sharma -> Partial repayments ₹10,000 + ₹15,000 principal + ₹1,500 interest -> ₹25,000 outstanding
+  const loanRahulId = 'loan_demo_rahul_1';
+  pushTx({
+    id: 'tx_demo_loan_rahul_disb',
+    accountId: 'acc_demo_hdfc',
+    bankName: 'HDFC Bank',
+    date: dateOffset(4, 8),
+    originalNarration: 'IMPS-624110022334-RAHUL SHARMA-PERSONAL LOAN GIVEN-UTIB0000102',
+    debit: 50000,
+    entityId: 'ent_demo_rahul',
+    classification: 'money_lent',
+    classificationStatus: 'manual',
+    classificationReason: 'Linked loan disbursement to Rahul Sharma',
+    loanId: loanRahulId,
+    notes: 'Short-term loan to Rahul Sharma (receivable asset)',
+  });
+
+  pushTx({
+    id: 'tx_demo_loan_rahul_rep1',
+    accountId: 'acc_demo_hdfc',
+    bankName: 'HDFC Bank',
+    date: dateOffset(2, 12),
+    originalNarration: 'IMPS-624310055667-RAHUL SHARMA-LOAN PRINCIPAL REPAYMENT 1',
+    credit: 10000,
+    entityId: 'ent_demo_rahul',
+    classification: 'loan_principal_recovered',
+    classificationStatus: 'manual',
+    classificationReason: 'Partial principal repayment #1 for Rahul Sharma loan',
+    loanId: loanRahulId,
+    loanRepaymentPrincipal: 10000,
+    loanRepaymentInterest: 0,
+  });
+
+  pushTx({
+    id: 'tx_demo_loan_rahul_rep2',
+    accountId: 'acc_demo_sbi',
+    bankName: 'State Bank of India',
+    date: dateOffset(1, 14),
+    originalNarration: 'BY TRANSFER-UPI/CR/624410088990/RAHUL SHARMA/OKAXIS/rahul123@okaxis/Loan Return + Interest',
+    credit: 16500,
+    entityId: 'ent_demo_rahul',
+    classification: 'loan_principal_recovered',
+    classificationStatus: 'manual',
+    classificationReason: 'Partial repayment #2 (₹15,000 principal + ₹1,500 interest)',
+    loanId: loanRahulId,
+    loanRepaymentPrincipal: 15000,
+    loanRepaymentInterest: 1500,
+  });
+
+  demoLoans.push({
+    id: loanRahulId,
+    borrowerName: 'Rahul Sharma',
+    entityId: 'ent_demo_rahul',
+    principalAmount: 50000,
+    dateLent: dateOffset(4, 8),
+    sourceAccountId: 'acc_demo_hdfc',
+    sourceBankName: 'HDFC Bank',
+    disbursementTxId: 'tx_demo_loan_rahul_disb',
+    referenceNo: '624110022334',
+    interestRatePct: 12,
+    status: 'partially_repaid',
+    notes: 'Two partial repayments received; ₹25,000 principal remaining',
+    isDemo: true,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  });
+
+  demoRepayments.push(
+    {
+      id: 'repay_demo_rahul_1',
+      loanId: loanRahulId,
+      transactionId: 'tx_demo_loan_rahul_rep1',
+      date: dateOffset(2, 12),
+      principalAmount: 10000,
+      interestAmount: 0,
+      accountId: 'acc_demo_hdfc',
+      referenceNo: '624310055667',
+      notes: 'First partial repayment',
+      isDemo: true,
+      createdAt: nowIso,
+    },
+    {
+      id: 'repay_demo_rahul_2',
+      loanId: loanRahulId,
+      transactionId: 'tx_demo_loan_rahul_rep2',
+      date: dateOffset(1, 14),
+      principalAmount: 15000,
+      interestAmount: 1500,
+      accountId: 'acc_demo_sbi',
+      referenceNo: '624410088990',
+      notes: 'Second partial repayment with ₹1,500 interest',
+      isDemo: true,
+      createdAt: nowIso,
+    }
+  );
+
+  // 3. Loan 2: ₹35,000 lent to Vikram Mehta (active, ₹0 repaid so far)
+  const loanVikramId = 'loan_demo_vikram_1';
+  pushTx({
+    id: 'tx_demo_loan_vikram_disb',
+    accountId: 'acc_demo_sbi',
+    bankName: 'State Bank of India',
+    date: dateOffset(1, 5),
+    originalNarration: 'TO TRANSFER-IMPS/624511223344/VIKRAM MEHTA/HAND LOAN/ICIC0000201',
+    debit: 35000,
+    classification: 'money_lent',
+    classificationStatus: 'manual',
+    classificationReason: 'Linked loan disbursement to Vikram Mehta',
+    loanId: loanVikramId,
+    notes: 'Medical emergency bridge loan to Vikram Mehta',
+  });
+
+  demoLoans.push({
+    id: loanVikramId,
+    borrowerName: 'Vikram Mehta',
+    principalAmount: 35000,
+    dateLent: dateOffset(1, 5),
+    sourceAccountId: 'acc_demo_sbi',
+    sourceBankName: 'State Bank of India',
+    disbursementTxId: 'tx_demo_loan_vikram_disb',
+    referenceNo: '624511223344',
+    status: 'active',
+    notes: 'Expected repayment next quarter',
+    isDemo: true,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  });
+
   await db.transaction(
     'rw',
     [
@@ -686,6 +859,8 @@ export async function loadDemoDataset(): Promise<void> {
       db.categories,
       db.rules,
       db.entities,
+      db.loans,
+      db.loanRepayments,
       db.transferSuggestions,
       db.appMeta,
     ],
@@ -695,6 +870,8 @@ export async function loadDemoDataset(): Promise<void> {
       await db.entities.bulkPut(entities);
       await db.rules.bulkPut(rules);
       await db.transactions.bulkPut(transactions);
+      await db.loans.bulkPut(demoLoans);
+      await db.loanRepayments.bulkPut(demoRepayments);
       await db.transferSuggestions.bulkPut(transferSuggestions);
       await db.appMeta.put({ key: 'mode', value: 'demo' });
       await db.appMeta.put({ key: 'initialized', value: true });

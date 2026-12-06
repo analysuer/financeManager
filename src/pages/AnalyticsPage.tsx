@@ -22,6 +22,11 @@ import type {
 import { isLikelyMerchantName } from '../lib/parser/narrationParser';
 import { resolveTransactionEntity } from '../lib/engine/beneficiaryCore';
 import {
+  getTransactionActualExpense,
+  getTransactionActualIncome,
+  isInternalTransferTx,
+} from '../lib/engine/accountingEngine';
+import {
   formatCompactINR,
   formatDateDisplay,
   formatINR,
@@ -55,19 +60,22 @@ export function AnalyticsPage({
     () =>
       transactions.filter(
         (tx) =>
-          !tx.isInternalTransfer &&
+          !isInternalTransferTx(tx) &&
           (selectedAccountId === 'all' || tx.accountId === selectedAccountId)
       ),
     [transactions, selectedAccountId]
   );
 
-  // 1. Income vs Expense Trend (Monthly or Yearly)
+  // 1. Actual Income vs Actual Expense Trend (Monthly or Yearly)
   const trendData = useMemo(() => {
     const map = new Map<
       string,
       { period: string; label: string; income: number; expense: number; net: number }
     >();
     for (const tx of externalTxs) {
+      const inc = getTransactionActualIncome(tx);
+      const exp = getTransactionActualExpense(tx);
+      if (inc === 0 && exp === 0) continue;
       const key = granularity === 'monthly' ? tx.date.slice(0, 7) : tx.date.slice(0, 4);
       const entry = map.get(key) || {
         period: key,
@@ -76,19 +84,23 @@ export function AnalyticsPage({
         expense: 0,
         net: 0,
       };
-      entry.income += tx.credit;
-      entry.expense += tx.debit;
+      entry.income += inc;
+      entry.expense += exp;
       entry.net = entry.income - entry.expense;
       map.set(key, entry);
     }
     return Array.from(map.values()).sort((a, b) => a.period.localeCompare(b.period));
   }, [externalTxs, granularity]);
 
-  // 2. Category-wise Spending
+  // 2. Category-wise Actual Expenses (excludes loans, investments, transfers)
   const categoryData = useMemo(() => {
-    const map = new Map<string, { categoryId: string; name: string; color: string; spent: number; count: number }>();
+    const map = new Map<
+      string,
+      { categoryId: string; name: string; color: string; spent: number; count: number }
+    >();
     for (const tx of externalTxs) {
-      if (tx.debit <= 0) continue;
+      const exp = getTransactionActualExpense(tx);
+      if (exp <= 0) continue;
       const cid = tx.categoryId || 'uncategorized';
       const cat = tx.categoryId ? categoryMap.get(tx.categoryId) : undefined;
       const entry = map.get(cid) || {
@@ -98,17 +110,23 @@ export function AnalyticsPage({
         spent: 0,
         count: 0,
       };
-      entry.spent += tx.debit;
+      entry.spent += exp;
       entry.count += 1;
       map.set(cid, entry);
     }
     return Array.from(map.values()).sort((a, b) => b.spent - a.spent);
   }, [externalTxs, categoryMap]);
 
-  // 3. Person-wise vs Merchant-wise Spending (Consolidated through canonical beneficiary profiles)
+  // 3. Person-wise Cash Flows & Merchant-wise Actual Spending
   const { personSpending, merchantSpending } = useMemo(() => {
-    const peopleMap = new Map<string, { name: string; entityId?: string; paid: number; received: number; count: number }>();
-    const merchantMap = new Map<string, { name: string; entityId?: string; paid: number; count: number }>();
+    const peopleMap = new Map<
+      string,
+      { name: string; entityId?: string; paid: number; received: number; count: number }
+    >();
+    const merchantMap = new Map<
+      string,
+      { name: string; entityId?: string; paid: number; count: number }
+    >();
 
     for (const tx of externalTxs) {
       const ent = resolveTransactionEntity(tx, entities, entityMap);
@@ -128,16 +146,19 @@ export function AnalyticsPage({
         cur.received += tx.credit;
         cur.count += 1;
         peopleMap.set(key, cur);
-      } else if (tx.debit > 0) {
-        const cur = merchantMap.get(key) || {
-          name: label,
-          entityId: ent?.id,
-          paid: 0,
-          count: 0,
-        };
-        cur.paid += tx.debit;
-        cur.count += 1;
-        merchantMap.set(key, cur);
+      } else {
+        const exp = getTransactionActualExpense(tx);
+        if (exp > 0) {
+          const cur = merchantMap.get(key) || {
+            name: label,
+            entityId: ent?.id,
+            paid: 0,
+            count: 0,
+          };
+          cur.paid += exp;
+          cur.count += 1;
+          merchantMap.set(key, cur);
+        }
       }
     }
 
@@ -152,25 +173,36 @@ export function AnalyticsPage({
     };
   }, [externalTxs, entities, entityMap]);
 
-  // 4. Bank-wise Spending
+  // 4. Bank-wise Actual Expenses & Actual Income
   const bankSpending = useMemo(() => {
-    const map = new Map<string, { bankName: string; spent: number; received: number; count: number }>();
+    const map = new Map<
+      string,
+      { bankName: string; spent: number; received: number; count: number }
+    >();
     for (const tx of externalTxs) {
-      const cur = map.get(tx.bankName) || { bankName: tx.bankName, spent: 0, received: 0, count: 0 };
-      cur.spent += tx.debit;
-      cur.received += tx.credit;
+      const exp = getTransactionActualExpense(tx);
+      const inc = getTransactionActualIncome(tx);
+      if (exp === 0 && inc === 0) continue;
+      const cur = map.get(tx.bankName) || {
+        bankName: tx.bankName,
+        spent: 0,
+        received: 0,
+        count: 0,
+      };
+      cur.spent += exp;
+      cur.received += inc;
       cur.count += 1;
       map.set(tx.bankName, cur);
     }
     return Array.from(map.values()).sort((a, b) => b.spent - a.spent);
   }, [externalTxs]);
 
-  // 5. Highest Transactions & Uncategorized Spotlight
+  // 5. Highest Actual Expenses & Uncategorized Spotlight
   const highestTransactions = useMemo(
     () =>
       [...externalTxs]
-        .filter((t) => t.debit > 0)
-        .sort((a, b) => b.debit - a.debit)
+        .filter((t) => getTransactionActualExpense(t) > 0)
+        .sort((a, b) => getTransactionActualExpense(b) - getTransactionActualExpense(a))
         .slice(0, 8),
     [externalTxs]
   );
@@ -254,9 +286,11 @@ export function AnalyticsPage({
       <Card>
         <CardHeader>
           <CardTitle>
-            {granularity === 'monthly' ? 'Monthly' : 'Yearly'} Income, Expenses &amp; Net Savings
+            {granularity === 'monthly' ? 'Monthly' : 'Yearly'} Actual Income, Actual Expenses &amp; Operating Surplus
           </CardTitle>
-          <CardDescription>Click a period bar to view all transactions for that period</CardDescription>
+          <CardDescription>
+            Excludes capital, loan principal, investments, and internal transfers · Click a point to drill down
+          </CardDescription>
         </CardHeader>
         <CardContent>
           <div className="h-72 w-full">
@@ -287,10 +321,10 @@ export function AnalyticsPage({
                   formatter={(val: unknown, name: unknown) => [
                     formatINR(Number(val)),
                     String(name) === 'income'
-                      ? 'Income'
+                      ? 'Actual Income'
                       : String(name) === 'expense'
-                        ? 'Expenses'
-                        : 'Net Cash Flow',
+                        ? 'Actual Expenses'
+                        : 'Operating Surplus',
                   ]}
                 />
                 <Line
@@ -405,8 +439,8 @@ export function AnalyticsPage({
 
         <Card className="lg:col-span-5">
           <CardHeader>
-            <CardTitle>Bank-wise Spending &amp; Credits</CardTitle>
-            <CardDescription>Click a bank to view its ledger</CardDescription>
+            <CardTitle>Bank-wise Actual Expenses &amp; Income</CardTitle>
+            <CardDescription>Genuine income &amp; expenses per bank (excludes loans &amp; transfers)</CardDescription>
           </CardHeader>
           <CardContent>
             <div className="h-72 w-full">
@@ -437,7 +471,7 @@ export function AnalyticsPage({
                     }}
                     formatter={(val: unknown, name: unknown) => [
                       formatINR(Number(val)),
-                      String(name) === 'spent' ? 'Spent' : 'Received',
+                      String(name) === 'spent' ? 'Actual Expenses' : 'Actual Income',
                     ]}
                   />
                   <Bar
@@ -617,8 +651,8 @@ export function AnalyticsPage({
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <Card>
           <CardHeader>
-            <CardTitle>Highest Single Expenses</CardTitle>
-            <CardDescription>Largest external debits across selected accounts</CardDescription>
+            <CardTitle>Highest Single Actual Expenses</CardTitle>
+            <CardDescription>Largest genuine expenses (excludes loans lent &amp; investments)</CardDescription>
           </CardHeader>
           <CardContent className="p-0">
             <div className="divide-y divide-border border-t border-border text-xs">

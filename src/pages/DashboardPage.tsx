@@ -13,12 +13,14 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { ArrowRight, FileUp } from 'lucide-react';
+import { AlertCircle, ArrowRight, FileUp } from 'lucide-react';
 import type {
   BankAccount,
   Category,
   DateRangePreset,
   Entity,
+  LoanRecord,
+  LoanRepayment,
   NavPage,
   Transaction,
   TransactionFilterState,
@@ -28,11 +30,15 @@ import {
   formatINR,
   formatMonthLabel,
   getDateRangeFromPreset,
-  isReviewQueueTx,
-  isUncategorizedTx,
   toIsoDate,
 } from '../lib/utils';
 import { computeConsolidatedTopBeneficiaries } from '../lib/engine/beneficiaryCore';
+import {
+  computeFinancialLedgerMetrics,
+  getTransactionActualExpense,
+  getTransactionActualIncome,
+  isInternalTransferTx,
+} from '../lib/engine/accountingEngine';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
@@ -42,6 +48,8 @@ interface DashboardPageProps {
   transactions: Transaction[];
   categories: Category[];
   entities: Entity[];
+  loans?: LoanRecord[];
+  loanRepayments?: LoanRepayment[];
   selectedAccountId: string;
   onNavigate: (page: NavPage) => void;
   onDrillDown: (partialFilter: Partial<TransactionFilterState>) => void;
@@ -53,6 +61,7 @@ const DATE_PRESETS: Array<{ id: DateRangePreset; label: string }> = [
   { id: '3_months', label: '3 Months' },
   { id: '6_months', label: '6 Months' },
   { id: 'this_year', label: 'This Year' },
+  { id: 'all_time', label: 'All Time' },
   { id: 'custom', label: 'Custom Range' },
 ];
 
@@ -61,6 +70,8 @@ export function DashboardPage({
   transactions,
   categories,
   entities,
+  loans = [],
+  loanRepayments = [],
   selectedAccountId,
   onNavigate,
   onDrillDown,
@@ -85,43 +96,32 @@ export function DashboardPage({
   }, [transactions, selectedAccountId, from, to]);
 
   const externalTxs = useMemo(
-    () => scopedTxs.filter((tx) => !tx.isInternalTransfer),
+    () => scopedTxs.filter((tx) => !isInternalTransferTx(tx)),
     [scopedTxs]
   );
 
-  const internalTransferCount = scopedTxs.length - externalTxs.length;
+  // Authoritative Personal Financial Ledger computation
+  const ledger = useMemo(
+    () =>
+      computeFinancialLedgerMetrics({
+        accounts,
+        transactions,
+        loans,
+        loanRepayments,
+        dateFrom: from,
+        dateTo: to,
+        selectedAccountId,
+      }),
+    [accounts, transactions, loans, loanRepayments, from, to, selectedAccountId]
+  );
 
-  const kpis = useMemo(() => {
-    let totalReceived = 0;
-    let totalSpent = 0;
-    let uncategorized = 0;
-    let reviewCount = 0;
-
-    for (const tx of externalTxs) {
-      totalReceived += tx.credit;
-      totalSpent += tx.debit;
-      if (isReviewQueueTx(tx)) {
-        reviewCount++;
-      } else if (isUncategorizedTx(tx)) {
-        uncategorized++;
-      }
-    }
-
-    return {
-      totalReceived,
-      totalSpent,
-      netCashFlow: totalReceived - totalSpent,
-      totalTransactions: scopedTxs.length,
-      totalAccounts: selectedAccountId === 'all' ? accounts.length : 1,
-      uncategorized,
-      reviewCount,
-    };
-  }, [externalTxs, scopedTxs.length, accounts.length, selectedAccountId]);
-
-  // 1. Monthly Income vs Expenses & Spending Trend
+  // 1. Monthly Actual Income vs Actual Expenses & Spending Trend
   const monthlySeries = useMemo(() => {
     const map = new Map<string, { month: string; label: string; income: number; expense: number }>();
     for (const tx of externalTxs) {
+      const inc = getTransactionActualIncome(tx);
+      const exp = getTransactionActualExpense(tx);
+      if (inc === 0 && exp === 0) continue;
       const month = tx.date.slice(0, 7);
       const entry = map.get(month) || {
         month,
@@ -129,18 +129,22 @@ export function DashboardPage({
         income: 0,
         expense: 0,
       };
-      entry.income += tx.credit;
-      entry.expense += tx.debit;
+      entry.income += inc;
+      entry.expense += exp;
       map.set(month, entry);
     }
     return Array.from(map.values()).sort((a, b) => a.month.localeCompare(b.month));
   }, [externalTxs]);
 
-  // 2. Category-wise Expenses
+  // 2. Category-wise Actual Expenses (excludes loans, investments, transfers, and principal repayments)
   const categoryBreakdown = useMemo(() => {
-    const map = new Map<string, { categoryId: string; name: string; color: string; amount: number; count: number }>();
+    const map = new Map<
+      string,
+      { categoryId: string; name: string; color: string; amount: number; count: number }
+    >();
     for (const tx of externalTxs) {
-      if (tx.debit <= 0) continue;
+      const exp = getTransactionActualExpense(tx);
+      if (exp <= 0) continue;
       const catId = tx.categoryId || 'uncategorized';
       const cat = tx.categoryId ? categoryMap.get(tx.categoryId) : undefined;
       const entry = map.get(catId) || {
@@ -150,34 +154,42 @@ export function DashboardPage({
         amount: 0,
         count: 0,
       };
-      entry.amount += tx.debit;
+      entry.amount += exp;
       entry.count += 1;
       map.set(catId, entry);
     }
     return Array.from(map.values()).sort((a, b) => b.amount - a.amount);
   }, [externalTxs, categoryMap]);
 
-  // 3. Bank-wise Transaction Distribution
+  // 3. Bank-wise Distribution (Actual Expenses vs Actual Income aggregated per bank)
   const bankDistribution = useMemo(() => {
-    const map = new Map<string, { bankName: string; spent: number; received: number; count: number }>();
-    for (const tx of externalTxs) {
-      const entry = map.get(tx.bankName) || {
-        bankName: tx.bankName,
+    const map = new Map<
+      string,
+      { bankName: string; spent: number; received: number; balance: number; count: number }
+    >();
+    for (const acc of ledger.accountBalances) {
+      const entry = map.get(acc.bankName) || {
+        bankName: acc.bankName,
         spent: 0,
         received: 0,
+        balance: 0,
         count: 0,
       };
-      entry.spent += tx.debit;
-      entry.received += tx.credit;
-      entry.count += 1;
-      map.set(tx.bankName, entry);
+      entry.spent += acc.actualExpenses;
+      entry.received += acc.actualIncome;
+      entry.balance += acc.closingBalance;
+      entry.count += acc.transactionCount;
+      map.set(acc.bankName, entry);
     }
-    return Array.from(map.values()).sort((a, b) => b.spent - a.spent);
-  }, [externalTxs]);
+    return Array.from(map.values())
+      .filter((b) => b.spent > 0 || b.received > 0 || b.count > 0)
+      .sort((a, b) => b.spent - a.spent);
+  }, [ledger.accountBalances]);
 
-  // 4. Top 10 Merchants / Persons by Payment Amount (Consolidated across linked aliases & UPI IDs)
+  // 4. Top 10 Merchants / Persons by Actual Expense Spend (excludes loan disbursements & investments)
   const topPayees = useMemo(() => {
-    return computeConsolidatedTopBeneficiaries(externalTxs, entities, {
+    const expenseOnlyTxs = externalTxs.filter((tx) => getTransactionActualExpense(tx) > 0);
+    return computeConsolidatedTopBeneficiaries(expenseOnlyTxs, entities, {
       direction: 'debit',
       entityTypeFilter: 'all',
       limit: 10,
@@ -209,7 +221,7 @@ export function DashboardPage({
             No bank statements imported yet
           </h2>
           <p className="mt-1.5 max-w-md text-sm text-muted-foreground">
-            Import a CSV, Excel, or PDF statement from HDFC, SBI, ICICI, Axis, Kotak, or PNB to start analyzing your cash flow locally in your browser.
+            Import a CSV, Excel, or PDF statement from HDFC, SBI, ICICI, Axis, Kotak, Slice, BOI, or PNB to start analyzing your personal ledger locally in your browser.
           </p>
           <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
             <Button onClick={() => onNavigate('import')}>
@@ -278,128 +290,279 @@ export function DashboardPage({
         )}
       </div>
 
-      {/* 6-Metric Unified KPI Strip (hairline divided, zero nested cards) */}
-      <div className="grid grid-cols-2 divide-y divide-border overflow-hidden rounded-lg border border-border bg-card sm:grid-cols-3 lg:grid-cols-6 lg:divide-x lg:divide-y-0">
-        <div className="p-4">
-          <div className="text-xs font-medium text-muted-foreground">Total Received</div>
-          <div className="mt-1.5 font-mono text-lg font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
-            {formatINR(kpis.totalReceived, false)}
+      {/* Classification Review Notice (only shown when uncertain transactions await confirmation) */}
+      {ledger.reviewClassificationCount > 0 && (
+        <div className="flex flex-col gap-2 rounded-lg border border-border bg-card px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-start gap-2.5 text-xs">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <div>
+              <span className="font-semibold text-foreground">
+                {ledger.reviewClassificationCount} transaction
+                {ledger.reviewClassificationCount === 1 ? '' : 's'} pending financial classification
+              </span>
+              <span className="ml-1.5 text-muted-foreground">
+                Unclassified entries stay out of Actual Income and Actual Expenses until you confirm whether they are income, expenses, capital, or loans.
+              </span>
+            </div>
           </div>
-          <div className="mt-1 text-[11px] text-muted-foreground">External credits</div>
-        </div>
-
-        <div className="p-4">
-          <div className="text-xs font-medium text-muted-foreground">Total Spent</div>
-          <div className="mt-1.5 font-mono text-lg font-semibold tabular-nums text-foreground">
-            {formatINR(kpis.totalSpent, false)}
-          </div>
-          <div className="mt-1 text-[11px] text-muted-foreground">External debits</div>
-        </div>
-
-        <div className="p-4">
-          <div className="text-xs font-medium text-muted-foreground">Net Cash Flow</div>
-          <div
-            className={`mt-1.5 font-mono text-lg font-semibold tabular-nums ${
-              kpis.netCashFlow >= 0
-                ? 'text-emerald-600 dark:text-emerald-400'
-                : 'text-red-600 dark:text-red-400'
-            }`}
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() =>
+              onDrillDown({
+                classification: 'review_classification',
+                dateFrom: from,
+                dateTo: to,
+                accountId: selectedAccountId,
+              })
+            }
+            className="h-7 shrink-0 whitespace-nowrap text-xs"
           >
-            {kpis.netCashFlow >= 0 ? '+' : ''}
-            {formatINR(kpis.netCashFlow, false)}
+            Review Queue
+            <ArrowRight className="h-3.5 w-3.5" />
+          </Button>
+        </div>
+      )}
+
+      {/* 10 Separate Personal Financial Ledger KPIs — Hairline-Divided Two-Tier Overview */}
+      <div className="space-y-3">
+        {/* Tier 1: Cash Flow, Income & Expenses (Period Flow) */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+            <span>Income, Expenses &amp; Cash Flow (Selected Period)</span>
+            <span>Capital, loans &amp; internal transfers strictly excluded from P&amp;L</span>
           </div>
-          <div className="mt-1 text-[11px] text-muted-foreground">
-            {internalTransferCount > 0
-              ? `${internalTransferCount} internal excluded`
-              : 'Received minus spent'}
+          <div className="grid grid-cols-2 divide-y divide-border overflow-hidden rounded-lg border border-border bg-card sm:grid-cols-3 lg:grid-cols-5 lg:divide-x lg:divide-y-0">
+            <button
+              type="button"
+              onClick={() =>
+                onDrillDown({
+                  classification: 'capital_introduced',
+                  dateFrom: from,
+                  dateTo: to,
+                  accountId: selectedAccountId,
+                })
+              }
+              className="p-4 text-left transition-colors hover:bg-secondary/40 cursor-pointer"
+            >
+              <div className="text-xs font-medium text-muted-foreground">Total Capital Introduced</div>
+              <div className="mt-1.5 font-mono text-lg font-semibold tabular-nums text-foreground">
+                {formatINR(ledger.totalCapitalIntroduced, false)}
+              </div>
+              <div className="mt-1 text-[11px] text-muted-foreground">
+                Owner funds · Excluded from income
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                onDrillDown({
+                  classification: 'actual_income',
+                  dateFrom: from,
+                  dateTo: to,
+                  accountId: selectedAccountId,
+                })
+              }
+              className="p-4 text-left transition-colors hover:bg-secondary/40 cursor-pointer"
+            >
+              <div className="text-xs font-medium text-muted-foreground">Actual Income</div>
+              <div className="mt-1.5 font-mono text-lg font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+                {formatINR(ledger.actualIncome, false)}
+              </div>
+              <div className="mt-1 text-[11px] text-muted-foreground">
+                {ledger.loanInterestReceived > 0
+                  ? `Incl. ${formatCompactINR(ledger.loanInterestReceived)} loan interest`
+                  : 'Salary, business & interest only'}
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                onDrillDown({
+                  classification: 'actual_expense',
+                  dateFrom: from,
+                  dateTo: to,
+                  accountId: selectedAccountId,
+                })
+              }
+              className="p-4 text-left transition-colors hover:bg-secondary/40 cursor-pointer"
+            >
+              <div className="text-xs font-medium text-muted-foreground">Actual Expenses</div>
+              <div className="mt-1.5 font-mono text-lg font-semibold tabular-nums text-foreground">
+                {formatINR(ledger.actualExpenses, false)}
+              </div>
+              <div className="mt-1 text-[11px] text-muted-foreground">
+                {ledger.bankCharges > 0
+                  ? `Incl. ${formatCompactINR(ledger.bankCharges)} bank charges`
+                  : 'Genuine spend · Excl. loans'}
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onNavigate('transfers')}
+              className="p-4 text-left transition-colors hover:bg-secondary/40 cursor-pointer"
+            >
+              <div className="text-xs font-medium text-muted-foreground">Internal Transfers</div>
+              <div className="mt-1.5 font-mono text-lg font-semibold tabular-nums text-foreground">
+                {formatINR(ledger.internalTransfersVolume, false)}
+              </div>
+              <div className="mt-1 text-[11px] text-muted-foreground">
+                {ledger.internalTransferCount} transfer
+                {ledger.internalTransferCount === 1 ? '' : 's'} · Excluded from P&amp;L
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                onDrillDown({
+                  dateFrom: from,
+                  dateTo: to,
+                  accountId: selectedAccountId,
+                })
+              }
+              className="p-4 text-left transition-colors hover:bg-secondary/40 cursor-pointer"
+            >
+              <div className="text-xs font-medium text-muted-foreground">Net Cash Flow</div>
+              <div
+                className={`mt-1.5 font-mono text-lg font-semibold tabular-nums ${
+                  ledger.netCashFlow >= 0
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-red-600 dark:text-red-400'
+                }`}
+              >
+                {ledger.netCashFlow >= 0 ? '+' : ''}
+                {formatINR(ledger.netCashFlow, false)}
+              </div>
+              <div className="mt-1 text-[11px] text-muted-foreground">
+                External inflows minus outflows
+              </div>
+            </button>
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() =>
-            onDrillDown({ dateFrom: from, dateTo: to, accountId: selectedAccountId })
-          }
-          className="p-4 text-left transition-colors hover:bg-secondary/40 cursor-pointer"
-        >
-          <div className="text-xs font-medium text-muted-foreground">Transactions</div>
-          <div className="mt-1.5 font-mono text-lg font-semibold tabular-nums text-foreground">
-            {kpis.totalTransactions.toLocaleString('en-IN')}
+        {/* Tier 2: Loans, Cash Balances & Net Financial Position (Balance Sheet) */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+            <span>Loans, Bank Balances &amp; Net Financial Position</span>
+            <span>
+              Assets (Cash + Receivables
+              {ledger.otherAssetsInvestments > 0
+                ? ` + ${formatCompactINR(ledger.otherAssetsInvestments)} Investments`
+                : ''}
+              )
+              {ledger.totalLiabilities > 0
+                ? ` − ${formatCompactINR(ledger.totalLiabilities)} Liabilities`
+                : ''}
+            </span>
           </div>
-          <div className="mt-1 text-[11px] text-primary">View ledger →</div>
-        </button>
+          <div className="grid grid-cols-2 divide-y divide-border overflow-hidden rounded-lg border border-border bg-card sm:grid-cols-3 lg:grid-cols-5 lg:divide-x lg:divide-y-0">
+            <button
+              type="button"
+              onClick={() => onNavigate('loans')}
+              className="p-4 text-left transition-colors hover:bg-secondary/40 cursor-pointer"
+            >
+              <div className="text-xs font-medium text-muted-foreground">Total Money Lent</div>
+              <div className="mt-1.5 font-mono text-lg font-semibold tabular-nums text-foreground">
+                {formatINR(ledger.totalMoneyLent, false)}
+              </div>
+              <div className="mt-1 text-[11px] text-muted-foreground">
+                Period loans given · Not expense
+              </div>
+            </button>
 
-        <button
-          type="button"
-          onClick={() => onNavigate('accounts')}
-          className="p-4 text-left transition-colors hover:bg-secondary/40 cursor-pointer"
-        >
-          <div className="text-xs font-medium text-muted-foreground">Bank Accounts</div>
-          <div className="mt-1.5 font-mono text-lg font-semibold tabular-nums text-foreground">
-            {kpis.totalAccounts}
-          </div>
-          <div className="mt-1 text-[11px] text-muted-foreground">
-            {selectedAccountId === 'all' ? 'Combined view' : 'Single account'}
-          </div>
-        </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('loans')}
+              className="p-4 text-left transition-colors hover:bg-secondary/40 cursor-pointer"
+            >
+              <div className="text-xs font-medium text-muted-foreground">Total Loan Recoveries</div>
+              <div className="mt-1.5 font-mono text-lg font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+                {formatINR(ledger.totalLoanPrincipalRecovered, false)}
+              </div>
+              <div className="mt-1 text-[11px] text-muted-foreground">
+                Principal recovered · Not income
+              </div>
+            </button>
 
-        <button
-          type="button"
-          onClick={() =>
-            onDrillDown({
-              categoryId: 'uncategorized',
-              dateFrom: from,
-              dateTo: to,
-              accountId: selectedAccountId,
-            })
-          }
-          className="p-4 text-left transition-colors hover:bg-secondary/40 cursor-pointer"
-        >
-          <div className="text-xs font-medium text-muted-foreground">Uncategorized</div>
-          <div
-            className={`mt-1.5 font-mono text-lg font-semibold tabular-nums ${
-              kpis.uncategorized > 0
-                ? 'text-amber-600 dark:text-amber-400'
-                : 'text-emerald-600 dark:text-emerald-400'
-            }`}
-          >
-            {kpis.uncategorized}
+            <button
+              type="button"
+              onClick={() => onNavigate('loans')}
+              className="p-4 text-left transition-colors hover:bg-secondary/40 cursor-pointer"
+            >
+              <div className="text-xs font-medium text-muted-foreground">
+                Outstanding Loan Receivables
+              </div>
+              <div className="mt-1.5 font-mono text-lg font-semibold tabular-nums text-primary">
+                {formatINR(ledger.outstandingLoanReceivables, false)}
+              </div>
+              <div className="mt-1 text-[11px] text-primary">Manage loans →</div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onNavigate('accounts')}
+              className="p-4 text-left transition-colors hover:bg-secondary/40 cursor-pointer"
+            >
+              <div className="text-xs font-medium text-muted-foreground">Total Bank Balances</div>
+              <div className="mt-1.5 font-mono text-lg font-semibold tabular-nums text-foreground">
+                {formatINR(ledger.totalBankBalances, false)}
+              </div>
+              <div className="mt-1 text-[11px] text-muted-foreground">
+                Across {ledger.accountBalances.length} account
+                {ledger.accountBalances.length === 1 ? '' : 's'}
+              </div>
+            </button>
+
+            <div className="p-4">
+              <div className="text-xs font-medium text-muted-foreground">
+                Net Financial Position
+              </div>
+              <div
+                className={`mt-1.5 font-mono text-lg font-semibold tabular-nums ${
+                  ledger.netFinancialPosition >= 0
+                    ? 'text-foreground'
+                    : 'text-red-600 dark:text-red-400'
+                }`}
+              >
+                {formatINR(ledger.netFinancialPosition, false)}
+              </div>
+              <div className="mt-1 text-[11px] text-muted-foreground">
+                Bank + Receivables + Assets − Debt
+              </div>
+            </div>
           </div>
-          <div className="mt-1 text-[11px] text-muted-foreground">
-            {kpis.uncategorized > 0
-              ? kpis.reviewCount > 0
-                ? `+ ${kpis.reviewCount} in review`
-                : 'Click to categorize'
-              : kpis.reviewCount > 0
-                ? `${kpis.reviewCount} pending review`
-                : 'All categorized'}
-          </div>
-        </button>
+        </div>
       </div>
 
-      {/* Row 1 Charts: Monthly Income vs Expenses + Category-wise Expenses */}
+      {/* Row 1 Charts: Monthly Actual Income vs Actual Expenses + Category-wise Expenses */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         <Card className="lg:col-span-7">
           <CardHeader className="flex flex-row items-center justify-between">
             <div>
-              <CardTitle>Monthly Income vs Expenses</CardTitle>
-              <CardDescription>Click any month bar to inspect its transactions</CardDescription>
+              <CardTitle>Monthly Actual Income vs Actual Expenses</CardTitle>
+              <CardDescription>
+                Excludes capital, loan principal, investments, and internal transfers · Click any month bar to inspect
+              </CardDescription>
             </div>
             <div className="flex items-center gap-4 text-xs text-muted-foreground">
               <span className="flex items-center gap-1.5">
                 <span className="h-2.5 w-2.5 rounded-xs bg-emerald-600" />
-                Income
+                Actual Income
               </span>
               <span className="flex items-center gap-1.5">
                 <span className="h-2.5 w-2.5 rounded-xs bg-slate-700 dark:bg-slate-400" />
-                Expenses
+                Actual Expenses
               </span>
             </div>
           </CardHeader>
           <CardContent>
             {monthlySeries.length === 0 ? (
               <div className="flex h-64 items-center justify-center text-sm text-muted-foreground">
-                No transactions in the selected date range.
+                No classified income or expense transactions in the selected date range.
               </div>
             ) : (
               <div className="h-72 w-full">
@@ -430,7 +593,7 @@ export function DashboardPage({
                       }}
                       formatter={(value: unknown, name: unknown) => [
                         formatINR(Number(value)),
-                        String(name) === 'income' ? 'Income' : 'Expenses',
+                        String(name) === 'income' ? 'Actual Income' : 'Actual Expenses',
                       ]}
                     />
                     <Bar
@@ -466,13 +629,15 @@ export function DashboardPage({
 
         <Card className="lg:col-span-5">
           <CardHeader>
-            <CardTitle>Category-wise Expenses</CardTitle>
-            <CardDescription>Click a category to filter matching expenses</CardDescription>
+            <CardTitle>Category-wise Actual Expenses</CardTitle>
+            <CardDescription>
+              Genuine expenses &amp; bank charges only · Click a category to inspect
+            </CardDescription>
           </CardHeader>
           <CardContent>
             {categoryBreakdown.length === 0 ? (
               <div className="flex h-64 items-center justify-center text-sm text-muted-foreground">
-                No expense data for this period.
+                No actual expense data for this period.
               </div>
             ) : (
               <div className="grid grid-cols-1 items-center gap-4 sm:grid-cols-2">
@@ -494,7 +659,7 @@ export function DashboardPage({
                           if (row?.categoryId) {
                             onDrillDown({
                               categoryId: row.categoryId,
-                              direction: 'debit',
+                              classification: 'actual_expense',
                               dateFrom: from,
                               dateTo: to,
                               accountId: selectedAccountId,
@@ -523,7 +688,9 @@ export function DashboardPage({
                 <div className="max-h-60 space-y-2 overflow-y-auto pr-1">
                   {categoryBreakdown.slice(0, 8).map((item) => {
                     const pct =
-                      kpis.totalSpent > 0 ? Math.round((item.amount / kpis.totalSpent) * 100) : 0;
+                      ledger.actualExpenses > 0
+                        ? Math.round((item.amount / ledger.actualExpenses) * 100)
+                        : 0;
                     return (
                       <button
                         key={item.categoryId}
@@ -531,7 +698,7 @@ export function DashboardPage({
                         onClick={() =>
                           onDrillDown({
                             categoryId: item.categoryId,
-                            direction: 'debit',
+                            classification: 'actual_expense',
                             dateFrom: from,
                             dateTo: to,
                             accountId: selectedAccountId,
@@ -563,13 +730,15 @@ export function DashboardPage({
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         <Card className="lg:col-span-6">
           <CardHeader>
-            <CardTitle>Monthly Spending Trend</CardTitle>
-            <CardDescription>Total external outflow progression across months</CardDescription>
+            <CardTitle>Monthly Actual Expense Trend</CardTitle>
+            <CardDescription>
+              Genuine expense progression across months (excludes loans &amp; investments)
+            </CardDescription>
           </CardHeader>
           <CardContent>
             {monthlySeries.length === 0 ? (
               <div className="flex h-60 items-center justify-center text-sm text-muted-foreground">
-                No trend data available.
+                No expense trend data available.
               </div>
             ) : (
               <div className="h-64 w-full">
@@ -597,7 +766,7 @@ export function DashboardPage({
                         fontSize: '12px',
                         color: 'var(--foreground)',
                       }}
-                      formatter={(val: unknown) => [formatINR(Number(val)), 'Monthly Spend']}
+                      formatter={(val: unknown) => [formatINR(Number(val)), 'Actual Expenses']}
                     />
                     <Area
                       type="monotone"
@@ -616,7 +785,7 @@ export function DashboardPage({
 
         <Card className="lg:col-span-6">
           <CardHeader>
-            <CardTitle>Bank-wise Distribution</CardTitle>
+            <CardTitle>Bank-wise Actual Income &amp; Expenses</CardTitle>
             <CardDescription>Click a bank bar to view transactions from that bank</CardDescription>
           </CardHeader>
           <CardContent>
@@ -659,7 +828,7 @@ export function DashboardPage({
                       }}
                       formatter={(val: unknown, name: unknown) => [
                         formatINR(Number(val)),
-                        String(name) === 'spent' ? 'Spent' : 'Received',
+                        String(name) === 'spent' ? 'Actual Expenses' : 'Actual Income',
                       ]}
                     />
                     <Bar
@@ -706,13 +875,13 @@ export function DashboardPage({
         </Card>
       </div>
 
-      {/* Row 3: Top 10 Merchants / Persons by Payment Amount */}
+      {/* Row 3: Top 10 Merchants / Persons by Actual Expense Spend */}
       <Card>
         <CardHeader className="flex flex-row items-center justify-between">
           <div>
-            <CardTitle>Top 10 Merchants &amp; Persons by Spend</CardTitle>
+            <CardTitle>Top 10 Merchants &amp; Persons by Actual Expense</CardTitle>
             <CardDescription>
-              Consolidated across merged aliases and UPI IDs · Click any recipient to open matching transactions
+              Consolidated across merged aliases and UPI IDs · Excludes loans lent and investments
             </CardDescription>
           </div>
           <Button variant="ghost" size="sm" onClick={() => onNavigate('people')}>
@@ -723,7 +892,7 @@ export function DashboardPage({
         <CardContent>
           {topPayees.length === 0 ? (
             <div className="py-10 text-center text-sm text-muted-foreground">
-              No outgoing payments recorded in this date range.
+              No actual expense payments recorded in this date range.
             </div>
           ) : (
             <div className="h-80 w-full">
@@ -758,7 +927,7 @@ export function DashboardPage({
                       fontSize: '12px',
                       color: 'var(--foreground)',
                     }}
-                    formatter={(val: unknown) => [formatINR(Number(val)), 'Total Paid']}
+                    formatter={(val: unknown) => [formatINR(Number(val)), 'Actual Expense']}
                   />
                   <Bar
                     dataKey="amount"
@@ -771,14 +940,14 @@ export function DashboardPage({
                       if (row?.entityId) {
                         onDrillDown({
                           entityId: row.entityId,
-                          direction: 'debit',
+                          classification: 'actual_expense',
                           dateFrom: from,
                           dateTo: to,
                         });
                       } else if (row?.name) {
                         onDrillDown({
                           search: row.name,
-                          direction: 'debit',
+                          classification: 'actual_expense',
                           dateFrom: from,
                           dateTo: to,
                         });

@@ -3,6 +3,7 @@ import { Building2, Edit3, Plus, Trash2, ArrowUpRight, Layers } from 'lucide-rea
 import { toast } from 'sonner';
 import { clearDemoDataOnly, db, hasDemoRecords } from '../db/database';
 import type { AccountType, BankAccount, BankCode, Transaction } from '../types/finance';
+import { computeFinancialLedgerMetrics } from '../lib/engine/accountingEngine';
 import { formatDateDisplay, formatINR, generateId } from '../lib/utils';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
 import { Button } from '../components/ui/button';
@@ -54,25 +55,15 @@ export function AccountsPage({
   const [color, setColor] = useState('#004c8f');
 
   const accountStats = useMemo(() => {
-    const map = new Map<
-      string,
-      { received: number; spent: number; count: number; lastDate: string }
-    >();
+    const ledger = computeFinancialLedgerMetrics({ accounts, transactions });
+    const balanceMap = new Map(ledger.accountBalances.map((b) => [b.accountId, b]));
+    const lastDateMap = new Map<string, string>();
     for (const tx of transactions) {
-      const entry = map.get(tx.accountId) || {
-        received: 0,
-        spent: 0,
-        count: 0,
-        lastDate: '',
-      };
-      entry.received += tx.credit;
-      entry.spent += tx.debit;
-      entry.count += 1;
-      if (tx.date > entry.lastDate) entry.lastDate = tx.date;
-      map.set(tx.accountId, entry);
+      const cur = lastDateMap.get(tx.accountId) || '';
+      if (tx.date > cur) lastDateMap.set(tx.accountId, tx.date);
     }
-    return map;
-  }, [transactions]);
+    return { balanceMap, lastDateMap };
+  }, [accounts, transactions]);
 
   const openAddModal = () => {
     setEditingAccount(null);
@@ -228,13 +219,12 @@ export function AccountsPage({
       ) : (
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
           {accounts.map((acc) => {
-            const stats = accountStats.get(acc.id) || {
-              received: 0,
-              spent: 0,
-              count: 0,
-              lastDate: '',
-            };
-            const estimatedBalance = acc.openingBalance + stats.received - stats.spent;
+            const bal = accountStats.balanceMap.get(acc.id);
+            const lastDate = accountStats.lastDateMap.get(acc.id) || '';
+            const closingBalance = bal ? bal.closingBalance : acc.openingBalance;
+            const actualIncome = bal?.actualIncome || 0;
+            const actualExpenses = bal?.actualExpenses || 0;
+            const txCount = bal?.transactionCount || 0;
 
             return (
               <Card key={acc.id} className="flex flex-col justify-between">
@@ -285,34 +275,42 @@ export function AccountsPage({
                 <CardContent className="space-y-4">
                   <div className="grid grid-cols-2 gap-3 border-t border-border pt-3 text-xs">
                     <div>
-                      <div className="text-muted-foreground">Total Credits</div>
-                      <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
-                        {formatINR(stats.received, false)}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-muted-foreground">Total Debits</div>
+                      <div className="text-muted-foreground">Closing Bank Balance</div>
                       <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-foreground">
-                        {formatINR(stats.spent, false)}
+                        {formatINR(closingBalance, false)}
                       </div>
-                    </div>
-                    <div>
-                      <div className="text-muted-foreground">Computed Net Position</div>
-                      <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-foreground">
-                        {formatINR(estimatedBalance, false)}
+                      <div className="text-[10px] text-muted-foreground">
+                        Opening: {formatINR(acc.openingBalance || 0, false)} (capital)
                       </div>
                     </div>
                     <div>
                       <div className="text-muted-foreground">Transactions</div>
                       <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-foreground">
-                        {stats.count.toLocaleString('en-IN')}
+                        {txCount.toLocaleString('en-IN')}
+                      </div>
+                      {bal && (bal.internalTransfersOut > 0 || bal.internalTransfersIn > 0) && (
+                        <div className="text-[10px] text-muted-foreground">
+                          Xfers: {formatINR(Math.max(bal.internalTransfersOut, bal.internalTransfersIn), false)}
+                        </div>
+                      )}
+                    </div>
+                    <div>
+                      <div className="text-muted-foreground">Actual Income</div>
+                      <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+                        {formatINR(actualIncome, false)}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-muted-foreground">Actual Expenses</div>
+                      <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-foreground">
+                        {formatINR(actualExpenses, false)}
                       </div>
                     </div>
                   </div>
 
                   <div className="flex items-center justify-between border-t border-border pt-3 text-xs">
                     <span className="text-muted-foreground">
-                      {stats.lastDate ? `Latest: ${formatDateDisplay(stats.lastDate)}` : 'No statements yet'}
+                      {lastDate ? `Latest: ${formatDateDisplay(lastDate)}` : 'No statements yet'}
                     </span>
                     <button
                       type="button"
@@ -436,7 +434,9 @@ export function AccountsPage({
             <DialogTitle>Delete Bank Account?</DialogTitle>
             <DialogDescription>
               This will permanently remove <strong>{deleteTarget?.customName}</strong> and all{' '}
-              <strong>{deleteTarget ? accountStats.get(deleteTarget.id)?.count || 0 : 0}</strong>{' '}
+              <strong>
+                {deleteTarget ? accountStats.balanceMap.get(deleteTarget.id)?.transactionCount || 0 : 0}
+              </strong>{' '}
               transactions stored under it from local IndexedDB storage.
             </DialogDescription>
           </DialogHeader>
