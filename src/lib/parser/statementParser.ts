@@ -6,11 +6,14 @@ import {
   buildPreviewRowsFromTabularWithDiagnostics,
   buildTabularDataAtHeaderRow,
   computeBalanceReconciliation,
+  detectBalanceMarkerRole,
   detectBankFromPdfLines,
   detectHeaderRowIndex,
+  detectPdfVisualColumns,
   detectPerPageColumnGeometry,
   generateSampleBankCsv,
   inferColumnMapping,
+  isNonTransactionRole,
   isUsableOcrLine,
   normalizeOcrLineText,
   parseCsvText,
@@ -18,9 +21,13 @@ import {
   parseFlexibleDate,
   parseLinesToPreviewRows,
   parsePdfPositionedLines,
+  parsePdfWithManualConfig,
   recomputePreviewDuplicates,
+  reconcilePreviewRows,
   reconstructPdfPositionedLines,
   type ColumnMapping,
+  type ManualPdfParseResult,
+  type PdfColumnGeometry,
   type PdfExtractionResult,
   type PdfPositionedLine,
   type RawPdfTextItem,
@@ -39,11 +46,14 @@ export {
   buildPreviewRowsFromTabularWithDiagnostics,
   buildTabularDataAtHeaderRow,
   computeBalanceReconciliation,
+  detectBalanceMarkerRole,
   detectBankFromPdfLines,
   detectHeaderRowIndex,
+  detectPdfVisualColumns,
   detectPerPageColumnGeometry,
   generateSampleBankCsv,
   inferColumnMapping,
+  isNonTransactionRole,
   isUsableOcrLine,
   normalizeOcrLineText,
   parseCsvText,
@@ -51,11 +61,15 @@ export {
   parseFlexibleDate,
   parseLinesToPreviewRows,
   parsePdfPositionedLines,
+  parsePdfWithManualConfig,
   recomputePreviewDuplicates,
+  reconcilePreviewRows,
   reconstructPdfPositionedLines,
 };
 export type {
   ColumnMapping,
+  ManualPdfParseResult,
+  PdfColumnGeometry,
   PdfExtractionResult,
   PdfPositionedLine,
   RawPdfTextItem,
@@ -236,12 +250,20 @@ export async function parsePdfFile(
       };
     }
 
-    const { rows, detectedColumns, openingBalance, closingBalance, diagnostics } =
-      parsePdfPositionedLines(lines, accountId, existingHashes, bankPresetHint, pageCount, {
-        forceBankStrategy,
-        pagesProcessed,
-        extractionMethod: 'digital_text',
-      });
+    const {
+      rows,
+      detectedColumns,
+      openingBalance,
+      closingBalance,
+      diagnostics,
+      positionedLines,
+      visualColumns,
+      perPageGeometry,
+    } = parsePdfPositionedLines(lines, accountId, existingHashes, bankPresetHint, pageCount, {
+      forceBankStrategy,
+      pagesProcessed,
+      extractionMethod: 'digital_text',
+    });
 
     if (hasScannedPages) {
       diagnostics.parsingErrors.push(
@@ -254,7 +276,7 @@ export async function parsePdfFile(
     let warning: string | undefined;
     if (rows.length === 0) {
       warning =
-        'Selectable digital text was extracted locally from this PDF, but no rows matched the selected bank parser strategy. Try switching the Bank / Parser Strategy below, inspect the Diagnostics panel, or export CSV/Excel from netbanking.';
+        'Selectable digital text was extracted locally from this PDF, but no rows matched the selected bank parser strategy. Open PDF Debug Mode or Manual Column Mapping below to map columns and reprocess locally.';
     } else if (diagnostics.validCount === 0) {
       warning =
         'Rows were detected, but none passed validation. Review and fix the highlighted validation issues below before importing.';
@@ -270,11 +292,11 @@ export async function parsePdfFile(
     ) {
       warning = `Opening/closing balance reconciliation detected a ₹${Math.abs(
         diagnostics.balanceReconciliation.discrepancy
-      ).toFixed(2)} discrepancy. Inspect unrecognized rows or verify debit/credit signs before importing.`;
+      ).toFixed(2)} discrepancy. Inspect flagged rows, flip debit/credit, or adjust manual column mapping before importing.`;
     } else if (diagnostics.unrecognizedRows.length > 0) {
       warning = `${diagnostics.unrecognizedRows.length} unrecognized row${
         diagnostics.unrecognizedRows.length === 1 ? '' : 's'
-      } were captured for review — inspect the Diagnostics panel below to ensure no transactions were missed.`;
+      } were captured for review — inspect PDF Debug Mode or Diagnostics below to ensure no transactions were missed.`;
     }
 
     return {
@@ -285,6 +307,9 @@ export async function parsePdfFile(
       hasScannedPages,
       scannedPageNumbers,
       rawLines,
+      positionedLines,
+      visualColumns,
+      perPageGeometry,
       parsedRows: rows,
       detectedColumns,
       openingBalance,
@@ -389,12 +414,27 @@ export async function runLocalPdfOcr(
   if (scannedPageNums.length === 0) {
     onProgress?.('All pages have selectable digital text — skipping unnecessary OCR...', 92);
     const digitalLines = reconstructPdfPositionedLines(digitalRawPages);
-    const { rows, detectedColumns, openingBalance, closingBalance, diagnostics } =
-      parsePdfPositionedLines(digitalLines, accountId, existingHashes, bankPresetHint, pdf.numPages, {
+    const {
+      rows,
+      detectedColumns,
+      openingBalance,
+      closingBalance,
+      diagnostics,
+      positionedLines,
+      visualColumns,
+      perPageGeometry,
+    } = parsePdfPositionedLines(
+      digitalLines,
+      accountId,
+      existingHashes,
+      bankPresetHint,
+      pdf.numPages,
+      {
         forceBankStrategy,
         pagesProcessed: pdf.numPages,
         extractionMethod: 'digital_text',
-      });
+      }
+    );
 
     return {
       fileType: 'pdf',
@@ -404,6 +444,9 @@ export async function runLocalPdfOcr(
       hasScannedPages: false,
       scannedPageNumbers: [],
       rawLines: digitalLines.map((l) => l.text),
+      positionedLines,
+      visualColumns,
+      perPageGeometry,
       parsedRows: rows,
       detectedColumns,
       openingBalance,
@@ -411,7 +454,7 @@ export async function runLocalPdfOcr(
       diagnostics,
       warning:
         rows.length === 0
-          ? 'All pages already contain selectable digital text (OCR skipped). Switch the Bank / Parser Strategy to re-parse or upload CSV/Excel.'
+          ? 'All pages already contain selectable digital text (OCR skipped). Use Manual Column Mapping or switch the Bank / Parser Strategy to reprocess.'
           : 'All pages already contained selectable digital text, so OCR was skipped to preserve 100% text accuracy.',
     };
   }
@@ -579,21 +622,29 @@ export async function runLocalPdfOcr(
     };
   }
 
-  const { rows: parsedRows, detectedColumns, openingBalance, closingBalance, diagnostics } =
-    parsePdfPositionedLines(
-      combinedLines,
-      accountId,
-      existingHashes,
-      bankPresetHint,
-      pdf.numPages,
-      {
-        forceBankStrategy,
-        pagesProcessed: totalPagesProcessed,
-        extractionMethod,
-        ocrPagesProcessed,
-        ocrAverageConfidence,
-      }
-    );
+  const {
+    rows: parsedRows,
+    detectedColumns,
+    openingBalance,
+    closingBalance,
+    diagnostics,
+    positionedLines,
+    visualColumns,
+    perPageGeometry,
+  } = parsePdfPositionedLines(
+    combinedLines,
+    accountId,
+    existingHashes,
+    bankPresetHint,
+    pdf.numPages,
+    {
+      forceBankStrategy,
+      pagesProcessed: totalPagesProcessed,
+      extractionMethod,
+      ocrPagesProcessed,
+      ocrAverageConfidence,
+    }
+  );
 
   if (skippedScannedCount > 0) {
     diagnostics.parsingErrors.push(
@@ -607,7 +658,7 @@ export async function runLocalPdfOcr(
   let warning: string | undefined;
   if (parsedRows.length === 0) {
     warning =
-      'Local OCR completed, but no valid date-and-amount transaction rows could be reliably recognized. Inspect the extracted OCR lines below, try selecting your bank parser manually, or upload a CSV/Excel statement.';
+      'Local OCR completed, but no valid date-and-amount transaction rows could be reliably recognized. Inspect PDF Debug Mode below, try selecting your bank parser manually, or upload a CSV/Excel statement.';
   } else if (uncertainCount > 0) {
     warning = `OCR extracted ${parsedRows.length} row${
       parsedRows.length === 1 ? '' : 's'
@@ -630,6 +681,9 @@ export async function runLocalPdfOcr(
     hasScannedPages: skippedScannedCount > 0,
     scannedPageNumbers: skippedScannedCount > 0 ? scannedPageNums.slice(MAX_OCR_SCANNED_PAGES) : [],
     rawLines: combinedLines.map((l) => l.text),
+    positionedLines,
+    visualColumns,
+    perPageGeometry,
     parsedRows,
     detectedColumns,
     openingBalance,

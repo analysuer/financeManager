@@ -4,9 +4,18 @@ import type {
   BankCode,
   ExtractionDiagnostics,
   ParsedRowPreview,
+  PdfVisualColumnCluster,
   UnrecognizedRow,
 } from '../../types/finance';
 import { computeDedupeHash, parseNarration } from './narrationParser';
+import {
+  detectBalanceMarkerRole,
+  detectPdfVisualColumns,
+  isNonTransactionRole,
+  parsePdfWithManualConfig,
+  reconcilePreviewRows,
+  type ManualPdfParseResult,
+} from './pdfManualParser';
 import {
   computeBalanceReconciliation,
   detectBankFromPdfLines,
@@ -28,17 +37,23 @@ import { generateId } from '../utils';
 
 export {
   computeBalanceReconciliation,
+  detectBalanceMarkerRole,
   detectBankFromPdfLines,
   detectChronologicalOrder,
+  detectPdfVisualColumns,
   detectPerPageColumnGeometry,
   extractAmountMatchesFromText,
+  isNonTransactionRole,
   isUsableOcrLine,
   normalizeOcrLineText,
   parsePdfStatementWithStrategies,
+  parsePdfWithManualConfig,
+  reconcilePreviewRows,
   reconstructPdfPositionedLines,
 };
 export type {
   BankPdfStrategy,
+  ManualPdfParseResult,
   PdfColumnGeometry,
   PdfParseDetailedResult,
   PdfPositionedItem,
@@ -75,6 +90,9 @@ export interface PdfExtractionResult {
   scannedPageNumbers?: number[];
   isPasswordProtected?: boolean;
   rawLines: string[];
+  positionedLines?: PdfPositionedLine[];
+  visualColumns?: PdfVisualColumnCluster[];
+  perPageGeometry?: Array<{ pageNum: number; geometry: PdfColumnGeometry }>;
   parsedRows: ParsedRowPreview[];
   detectedColumns?: {
     debitX?: number;
@@ -687,15 +705,30 @@ export function buildPreviewRowsFromTabularWithDiagnostics(params: {
 
     const parsed = parseNarration(originalNarration);
     const refNo = rawRef && !/^0+$/.test(rawRef) ? rawRef : parsed.referenceNo;
-    const balance = rawBal ? parseSignedAmount(rawBal) : undefined;
+    let balance = rawBal ? parseSignedAmount(rawBal) : undefined;
+
+    const markerEval = detectBalanceMarkerRole(originalNarration);
+    const rowRole = markerEval.role;
+    const needsManualReview = markerEval.isUncertain;
+    const reviewReason = markerEval.reason;
+
+    if (isNonTransactionRole(rowRole)) {
+      if (balance === undefined) {
+        balance = credit > 0 ? credit : debit > 0 ? debit : undefined;
+      }
+      debit = 0;
+      credit = 0;
+    }
 
     const validationErrors: string[] = [];
     if (!parsedDate) validationErrors.push('Invalid or missing date');
-    if (!Number.isFinite(debit) || !Number.isFinite(credit) || debit < 0 || credit < 0) {
-      validationErrors.push('Invalid transaction amount');
+    if (!isNonTransactionRole(rowRole)) {
+      if (!Number.isFinite(debit) || !Number.isFinite(credit) || debit < 0 || credit < 0) {
+        validationErrors.push('Invalid transaction amount');
+      }
+      if (debit === 0 && credit === 0) validationErrors.push('Amount is zero');
+      if (debit > 0 && credit > 0) validationErrors.push('Both debit and credit populated');
     }
-    if (debit === 0 && credit === 0) validationErrors.push('Amount is zero');
-    if (debit > 0 && credit > 0) validationErrors.push('Both debit and credit populated');
 
     const baseSig = `${parsedDate || rawDate}|${debit.toFixed(2)}|${credit.toFixed(2)}|${
       refNo || originalNarration.toLowerCase()
@@ -721,7 +754,13 @@ export function buildPreviewRowsFromTabularWithDiagnostics(params: {
       date: parsedDate || '',
       originalNarration,
       description: parsed.description,
-      beneficiary: parsed.beneficiary,
+      beneficiary: isNonTransactionRole(rowRole)
+        ? rowRole === 'opening_balance'
+          ? 'Opening Balance (Excluded)'
+          : rowRole === 'closing_balance'
+            ? 'Closing Balance (Excluded)'
+            : 'Carried Forward (Excluded)'
+        : parsed.beneficiary,
       upiId: parsed.upiId,
       referenceNo: refNo,
       debit,
@@ -730,23 +769,39 @@ export function buildPreviewRowsFromTabularWithDiagnostics(params: {
       transactionType: parsed.transactionType,
       dedupeHash,
       isDuplicate,
-      selected: !isDuplicate && validationErrors.length === 0,
+      selected:
+        !isDuplicate &&
+        validationErrors.length === 0 &&
+        !isNonTransactionRole(rowRole) &&
+        !needsManualReview,
       validationErrors,
       categoryConfidence: 'uncategorized',
       rawRowText: joinedRow,
+      rowRole,
+      needsManualReview,
+      reviewReason,
+      extractionConfidence: validationErrors.length > 0 ? 40 : needsManualReview ? 65 : 95,
+      parserStrategy: `${fileType.toUpperCase()} Column Mapping`,
     });
   }
 
-  const validCount = previews.filter((r) => r.validationErrors.length === 0).length;
-  const invalidCount = previews.length - validCount;
-  const duplicateCount = previews.filter((r) => r.isDuplicate).length;
-  const balanceReconciliation = computeBalanceReconciliation({
+  const reconciled = reconcilePreviewRows({
     rows: previews,
     printedOpeningBalance,
     printedClosingBalance,
   });
+  const reconciledRows = reconciled.rows;
+  const balanceReconciliation = reconciled.summary;
 
-  if (previews.length === 0) {
+  const validCount = reconciledRows.filter(
+    (r) => !isNonTransactionRole(r.rowRole) && r.validationErrors.length === 0
+  ).length;
+  const invalidCount = reconciledRows.filter(
+    (r) => !isNonTransactionRole(r.rowRole) && r.validationErrors.length > 0
+  ).length;
+  const duplicateCount = reconciledRows.filter((r) => r.isDuplicate).length;
+
+  if (reconciledRows.length === 0) {
     parsingErrors.push('No transaction rows matched the selected column mapping.');
   }
   if (invalidCount > 0) {
@@ -773,8 +828,8 @@ export function buildPreviewRowsFromTabularWithDiagnostics(params: {
     totalPages: 1,
     pagesProcessed: 1,
     rawLinesExtracted: rows.length,
-    totalRowsDetected: previews.length + unrecognizedRows.length,
-    successfullyParsed: previews.length,
+    totalRowsDetected: reconciledRows.length + unrecognizedRows.length,
+    successfullyParsed: reconciledRows.length,
     validCount,
     invalidCount,
     skippedRows,
@@ -784,7 +839,7 @@ export function buildPreviewRowsFromTabularWithDiagnostics(params: {
     balanceReconciliation,
   };
 
-  return { rows: previews, diagnostics };
+  return { rows: reconciledRows, diagnostics };
 }
 
 export function buildPreviewRowsFromTabular(params: {
@@ -856,14 +911,17 @@ export function recomputePreviewDuplicates(
   const occurrenceCounts = new Map<string, number>();
 
   return rows.map((row) => {
+    const nonTx = isNonTransactionRole(row.rowRole);
     const errors: string[] = [];
     const validDate = parseFlexibleDate(row.date);
-    if (!validDate) errors.push('Invalid date (YYYY-MM-DD)');
-    if (!Number.isFinite(row.debit) || !Number.isFinite(row.credit) || row.debit < 0 || row.credit < 0) {
-      errors.push('Invalid transaction amount');
+    if (!nonTx) {
+      if (!validDate) errors.push('Invalid date (YYYY-MM-DD)');
+      if (!Number.isFinite(row.debit) || !Number.isFinite(row.credit) || row.debit < 0 || row.credit < 0) {
+        errors.push('Invalid transaction amount');
+      }
+      if (row.debit === 0 && row.credit === 0) errors.push('Amount is zero');
+      if (row.debit > 0 && row.credit > 0) errors.push('Both debit and credit populated');
     }
-    if (row.debit === 0 && row.credit === 0) errors.push('Amount is zero');
-    if (row.debit > 0 && row.credit > 0) errors.push('Both debit and credit populated');
 
     const normalizedDate = validDate || row.date;
     const baseSig = `${normalizedDate}|${row.debit.toFixed(2)}|${row.credit.toFixed(2)}|${
@@ -891,7 +949,7 @@ export function recomputePreviewDuplicates(
       dedupeHash,
       isDuplicate,
       validationErrors: errors,
-      selected: isDuplicate || errors.length > 0 ? false : row.selected,
+      selected: nonTx || isDuplicate || errors.length > 0 ? false : row.selected,
     };
   });
 }

@@ -2,20 +2,26 @@ import assert from 'node:assert/strict';
 import * as XLSX from 'xlsx';
 import {
   buildPreviewRowsFromTabularWithDiagnostics,
+  detectBalanceMarkerRole,
   detectBankFromPdfLines,
+  detectPdfVisualColumns,
   inferColumnMapping,
+  isNonTransactionRole,
   isUsableOcrLine,
   normalizeOcrLineText,
   parseCsvText,
   parseExcelBuffer,
   parseFlexibleDate,
   parsePdfPositionedLines,
+  parsePdfWithManualConfig,
   recomputePreviewDuplicates,
+  reconcilePreviewRows,
   reconstructPdfPositionedLines,
   type PdfPositionedItem,
   type PdfPositionedLine,
   type RawPdfTextItem,
 } from '../statementCore';
+import type { PdfParserConfig } from '../../../types/finance';
 
 interface TestCase {
   name: string;
@@ -1579,6 +1585,271 @@ test('OCR normalization strips table borders without mutating amounts, rejects b
   // Apostrophe date coverage in parseFlexibleDate
   assert.equal(parseFlexibleDate("01 Sep '26"), '2026-09-01');
   assert.equal(parseFlexibleDate("02 Sep ’26"), '2026-09-02');
+});
+
+// ---------------------------------------------------------------------------
+// 19. Visual Column Clustering & Manual Column Mapping (Separate + Combined)
+// ---------------------------------------------------------------------------
+test('Visual column clustering detects X-bands and parsePdfWithManualConfig extracts multi-page custom layouts accurately', () => {
+  // Synthetic 2-page PDF with an unconventional column layout (Ref before Date, Credit before Debit)
+  const lines: PdfPositionedLine[] = [
+    makeLine(1, 770, [{ x: 30, str: 'REGIONAL CO-OP BANK STATEMENT' }]),
+    makeLine(1, 745, [
+      { x: 25, str: 'REF CODE', width: 55 },
+      { x: 95, str: 'POST DT', width: 55 },
+      { x: 165, str: 'NARRATIVE', width: 170 },
+      { x: 350, str: 'INFLOW', width: 55 },
+      { x: 420, str: 'OUTFLOW', width: 55 },
+      { x: 495, str: 'NET BAL', width: 65 },
+    ]),
+    makeLine(1, 720, [
+      { x: 25, str: 'OPEN-00' },
+      { x: 95, str: '01/10/2026' },
+      { x: 165, str: 'OPENING BALANCE B/F' },
+      { x: 495, str: '25,000.00' },
+    ]),
+    makeLine(1, 700, [
+      { x: 25, str: 'TXN-101' },
+      { x: 95, str: '02/10/2026' },
+      { x: 165, str: 'UPI PAYMENT GROCERY MART' },
+      { x: 420, str: '1,250.00' },
+      { x: 495, str: '23,750.00' },
+    ]),
+    makeLine(1, 690, [{ x: 165, str: 'ORDER REF 99182' }]),
+    makeLine(1, 670, [
+      { x: 25, str: 'TXN-102' },
+      { x: 95, str: '04/10/2026' },
+      { x: 165, str: 'NEFT CLIENT RETAINER' },
+      { x: 350, str: '15,000.00' },
+      { x: 495, str: '38,750.00' },
+    ]),
+    makeLine(1, 50, [{ x: 30, str: 'INTERNAL AUDIT FOOTER DO NOT IMPORT' }]),
+    // Page 2
+    makeLine(2, 720, [
+      { x: 25, str: 'TXN-103' },
+      { x: 95, str: '08/10/2026' },
+      { x: 165, str: 'ATM CASH WITHDRAWAL' },
+      { x: 420, str: '3,750.00' },
+      { x: 495, str: '35,000.00' },
+    ]),
+    makeLine(2, 695, [
+      { x: 25, str: 'CLOSE-00' },
+      { x: 95, str: '31/10/2026' },
+      { x: 165, str: 'CLOSING BALANCE C/F' },
+      { x: 495, str: '35,000.00' },
+    ]),
+  ];
+
+  // Visual columns should cluster cleanly into 6 distinct X-bands
+  const clusters = detectPdfVisualColumns(lines);
+  assert.ok(clusters.length >= 5, `Expected >=5 visual column clusters, got ${clusters.length}`);
+
+  const config: PdfParserConfig = {
+    id: 'cfg_custom_test',
+    name: 'Regional Co-op Custom Layout',
+    bankCode: 'GENERIC',
+    columns: {
+      reference: { xMin: 15, xMax: 85 },
+      date: { xMin: 88, xMax: 158 },
+      description: { xMin: 160, xMax: 342 },
+      credit: { xMin: 345, xMax: 412 },
+      debit: { xMin: 415, xMax: 488 },
+      balance: { xMin: 490, xMax: 580 },
+    },
+    skipPatterns: ['INTERNAL AUDIT FOOTER'],
+    createdAt: '2026-10-31T00:00:00.000Z',
+    updatedAt: '2026-10-31T00:00:00.000Z',
+  };
+
+  const res = parsePdfWithManualConfig({
+    lines,
+    config,
+    accountId: 'acc_manual',
+    existingHashes: new Set(),
+    pageCount: 2,
+  });
+
+  // 3 actual transactions + 1 opening balance + 1 closing balance = 5 rows total
+  assert.equal(res.rows.length, 5);
+  assert.equal(res.rows[0].rowRole, 'opening_balance');
+  assert.equal(res.rows[0].debit, 0);
+  assert.equal(res.rows[0].credit, 0);
+  assert.equal(res.rows[0].balance, 25000);
+  assert.equal(res.rows[0].selected, false);
+
+  assert.equal(res.rows[1].rowRole, 'transaction');
+  assert.equal(res.rows[1].date, '2026-10-02');
+  assert.equal(res.rows[1].referenceNo, 'TXN-101');
+  assert.equal(res.rows[1].debit, 1250);
+  assert.equal(res.rows[1].credit, 0);
+  assert.ok(res.rows[1].originalNarration.includes('ORDER REF 99182'));
+  assert.ok(res.rows[1].columnPositions?.dateX !== undefined);
+  assert.equal(res.rows[1].reconciliation?.status, 'matched');
+
+  assert.equal(res.rows[2].credit, 15000);
+  assert.equal(res.rows[2].debit, 0);
+  assert.equal(res.rows[2].reconciliation?.status, 'matched');
+
+  assert.equal(res.rows[3].debit, 3750);
+  assert.equal(res.rows[3].balance, 35000);
+  assert.equal(res.rows[3].reconciliation?.status, 'matched');
+
+  assert.equal(res.rows[4].rowRole, 'closing_balance');
+  assert.equal(res.rows[4].selected, false);
+
+  assert.equal(res.diagnostics.balanceReconciliation.status, 'matched');
+  assert.equal(res.diagnostics.balanceReconciliation.openingBalance, 25000);
+  assert.equal(res.diagnostics.balanceReconciliation.closingBalance, 35000);
+  assert.equal(res.diagnostics.balanceReconciliation.discrepancy, 0);
+});
+
+// ---------------------------------------------------------------------------
+// 20. Opening Balance / Brought-Forward / Closing Balance Protection & Review Routing
+// ---------------------------------------------------------------------------
+test('Opening balance, B/F, C/F, and closing balance rows are never treated as income/expenses; uncertain balance rows go to manual review while real bank fees remain transactions', () => {
+  // Unit checks on detectBalanceMarkerRole
+  assert.equal(detectBalanceMarkerRole('OPENING BALANCE').role, 'opening_balance');
+  assert.equal(detectBalanceMarkerRole('BALANCE B/F').role, 'opening_balance');
+  assert.equal(detectBalanceMarkerRole('Brought Forward from prev page').role, 'opening_balance');
+  assert.equal(detectBalanceMarkerRole('CARRIED FORWARD C/F').role, 'carried_forward');
+  assert.equal(detectBalanceMarkerRole('CLOSING BALANCE').role, 'closing_balance');
+
+  // Ambiguous balance row must be routed to manual review, NOT silently accepted as income/expense
+  const uncertain = detectBalanceMarkerRole('BALANCE ADJUSTMENT ENTRY');
+  assert.equal(uncertain.role, 'transaction');
+  assert.equal(uncertain.isUncertain, true);
+
+  // Genuine bank fee containing "balance" must remain a normal transaction
+  const minBalFee = detectBalanceMarkerRole('NON MAINTENANCE OF MINIMUM BALANCE CHARGES');
+  assert.equal(minBalFee.role, 'transaction');
+  assert.equal(minBalFee.isUncertain, false);
+
+  // End-to-end CSV test ensuring opening/closing/ambiguous/real-fee behave properly
+  const csv = [
+    'Date,Narration,Debit,Credit,Balance',
+    '01/11/2026,BALANCE BROUGHT FORWARD,,50000.00,50000.00',
+    '03/11/2026,MINIMUM BALANCE FEE,295.00,,49705.00',
+    '05/11/2026,BALANCE ADJUSTMENT,100.00,,49605.00',
+    '10/11/2026,UPI-LOCAL BAKERY,405.00,,49200.00',
+    '30/11/2026,CLOSING BALANCE,,49200.00,49200.00',
+  ].join('\n');
+
+  const tab = parseCsvText(csv);
+  const map = inferColumnMapping(tab.headers, 'GENERIC');
+  const res = buildPreviewRowsFromTabularWithDiagnostics({
+    rows: tab.rows,
+    mapping: map,
+    accountId: 'acc_open_guard',
+    existingHashes: new Set(),
+    fileType: 'csv',
+    bankPreset: 'GENERIC',
+  });
+
+  assert.equal(res.rows.length, 5);
+  // Row 0: Opening Balance (zeroed debit/credit, excluded from import)
+  assert.equal(res.rows[0].rowRole, 'opening_balance');
+  assert.equal(isNonTransactionRole(res.rows[0].rowRole), true);
+  assert.equal(res.rows[0].debit, 0);
+  assert.equal(res.rows[0].credit, 0);
+  assert.equal(res.rows[0].balance, 50000);
+  assert.equal(res.rows[0].selected, false);
+
+  // Row 1: Real bank fee kept as normal selected debit transaction
+  assert.equal(res.rows[1].rowRole, 'transaction');
+  assert.equal(res.rows[1].debit, 295);
+  assert.equal(res.rows[1].needsManualReview, false);
+  assert.equal(res.rows[1].selected, true);
+
+  // Row 2: Uncertain "BALANCE ADJUSTMENT" flagged for manual review & deselected by default
+  assert.equal(res.rows[2].rowRole, 'transaction');
+  assert.equal(res.rows[2].needsManualReview, true);
+  assert.equal(res.rows[2].selected, false);
+
+  // Row 3: Normal expense transaction
+  assert.equal(res.rows[3].debit, 405);
+  assert.equal(res.rows[3].selected, true);
+
+  // Row 4: Closing balance excluded
+  assert.equal(res.rows[4].rowRole, 'closing_balance');
+  assert.equal(res.rows[4].debit, 0);
+  assert.equal(res.rows[4].credit, 0);
+  assert.equal(res.rows[4].selected, false);
+
+  // Opening balance acted as reconciliation anchor so all transactions reconcile cleanly
+  assert.equal(res.diagnostics.balanceReconciliation.status, 'matched');
+  assert.equal(res.diagnostics.balanceReconciliation.openingBalance, 50000);
+  assert.equal(res.diagnostics.balanceReconciliation.openingBalanceSource, 'row_marked');
+  assert.equal(res.diagnostics.balanceReconciliation.discrepancy, 0);
+});
+
+// ---------------------------------------------------------------------------
+// 21. Row-by-Row Balance Reconciliation (Ascending & Descending) & Live Correction
+// ---------------------------------------------------------------------------
+test('Row-by-row reconciliation flags debit/credit inversion with swapFixesBalance and clears after manual correction', () => {
+  // Ascending statement where Row 2 has Debit/Credit swapped (should be Debit 1,500, recorded as Credit 1,500)
+  const ascCsv = [
+    'Date,Narration,Debit,Credit,Balance',
+    '01/11/2026,OPENING BALANCE,,,10000.00',
+    '02/11/2026,UPI-COFFEE SHOP,500.00,,9500.00',
+    '04/11/2026,UPI-ELECTRICITY BILL,,1500.00,8000.00',
+    '06/11/2026,NEFT-CLIENT PAY,,4000.00,12000.00',
+  ].join('\n');
+
+  const ascTab = parseCsvText(ascCsv);
+  const ascMap = inferColumnMapping(ascTab.headers, 'GENERIC');
+  const ascRes = buildPreviewRowsFromTabularWithDiagnostics({
+    rows: ascTab.rows,
+    mapping: ascMap,
+    accountId: 'acc_recon_asc',
+    existingHashes: new Set(),
+    fileType: 'csv',
+    bankPreset: 'GENERIC',
+  });
+
+  // Row 1 matches (10000 - 500 = 9500)
+  assert.equal(ascRes.rows[1].reconciliation?.status, 'matched');
+  // Row 2 mismatches (9500 + 1500 = 11000 != 8000, delta = -3000) and detects swapFixesBalance = true!
+  assert.equal(ascRes.rows[2].reconciliation?.status, 'mismatch');
+  assert.equal(ascRes.rows[2].reconciliation?.expectedBalance, 11000);
+  assert.equal(ascRes.rows[2].reconciliation?.delta, -3000);
+  assert.equal(ascRes.rows[2].reconciliation?.swapFixesBalance, true);
+  // Row 3 recovers from Row 2's actual balance (8000 + 4000 = 12000)
+  assert.equal(ascRes.rows[3].reconciliation?.status, 'matched');
+  assert.equal(ascRes.diagnostics.balanceReconciliation.status, 'mismatch');
+  assert.equal(ascRes.diagnostics.balanceReconciliation.rowLevelMismatches, 1);
+
+  // Simulate user clicking "Flip Dr/Cr" on Row 2 and re-running reconcilePreviewRows live
+  const correctedRows = ascRes.rows.map((r, idx) =>
+    idx === 2 ? { ...r, debit: r.credit, credit: r.debit } : r
+  );
+  const rechecked = reconcilePreviewRows({ rows: correctedRows });
+  assert.equal(rechecked.summary.status, 'matched');
+  assert.equal(rechecked.summary.rowLevelMismatches, 0);
+  assert.equal(rechecked.rows[2].reconciliation?.status, 'matched');
+
+  // Descending (reverse-chronological) statement with swapped Dr/Cr on newest row
+  const descCsv = [
+    'Date,Narration,Debit,Credit,Balance',
+    '10/11/2026,UPI-RENT PAYMENT,,5000.00,15000.00',
+    '05/11/2026,NEFT-INCOME,,10000.00,20000.00',
+    '01/11/2026,OPENING BALANCE,,,10000.00',
+  ].join('\n');
+
+  const descTab = parseCsvText(descCsv);
+  const descMap = inferColumnMapping(descTab.headers, 'GENERIC');
+  const descRes = buildPreviewRowsFromTabularWithDiagnostics({
+    rows: descTab.rows,
+    mapping: descMap,
+    accountId: 'acc_recon_desc',
+    existingHashes: new Set(),
+    fileType: 'csv',
+    bankPreset: 'GENERIC',
+  });
+
+  assert.equal(descRes.diagnostics.balanceReconciliation.chronologicalOrder, 'descending');
+  assert.equal(descRes.rows[0].reconciliation?.status, 'mismatch');
+  assert.equal(descRes.rows[0].reconciliation?.swapFixesBalance, true);
+  assert.equal(descRes.rows[1].reconciliation?.status, 'matched');
 });
 
 async function run() {

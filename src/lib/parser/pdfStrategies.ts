@@ -3,9 +3,18 @@ import type {
   BankCode,
   ExtractionDiagnostics,
   ParsedRowPreview,
+  ParsedRowRole,
+  PdfColumnPositions,
+  PdfVisualColumnCluster,
   UnrecognizedRow,
 } from '../../types/finance';
 import { computeDedupeHash, parseNarration } from './narrationParser';
+import {
+  detectBalanceMarkerRole,
+  detectPdfVisualColumns,
+  isNonTransactionRole,
+  reconcilePreviewRows,
+} from './pdfManualParser';
 import { generateId } from '../utils';
 
 export interface RawPdfTextItem {
@@ -1500,107 +1509,7 @@ export function computeBalanceReconciliation(params: {
   printedClosingBalance?: number;
   chronologicalOrder?: 'ascending' | 'descending' | 'unknown';
 }): BalanceReconciliation {
-  const { rows, printedOpeningBalance, printedClosingBalance } = params;
-  const validRows = rows.filter((r) => r.validationErrors.length === 0);
-
-  const detectedOrder =
-    params.chronologicalOrder && params.chronologicalOrder !== 'unknown'
-      ? params.chronologicalOrder
-      : detectChronologicalOrder(
-          validRows.map((r) => ({
-            date: r.date,
-            amount: r.debit > 0 ? r.debit : r.credit,
-            balance: r.balance,
-          }))
-        );
-
-  const ordered = detectedOrder === 'descending' ? [...validRows].reverse() : [...validRows];
-
-  let totalDebits = 0;
-  let totalCredits = 0;
-  for (const r of ordered) {
-    totalDebits += r.debit;
-    totalCredits += r.credit;
-  }
-  totalDebits = round2(totalDebits);
-  totalCredits = round2(totalCredits);
-
-  let rowLevelMismatches = 0;
-  for (let i = 1; i < ordered.length; i++) {
-    const prev = ordered[i - 1];
-    const curr = ordered[i];
-    if (prev.balance !== undefined && curr.balance !== undefined) {
-      const expected = round2(prev.balance + curr.credit - curr.debit);
-      if (Math.abs(expected - curr.balance) > 0.05) {
-        rowLevelMismatches++;
-      }
-    }
-  }
-
-  let openingBalance: number | undefined = printedOpeningBalance;
-  let openingBalanceSource: 'printed' | 'inferred' | undefined =
-    printedOpeningBalance !== undefined ? 'printed' : undefined;
-
-  if (openingBalance === undefined && ordered.length > 0) {
-    const first = ordered[0];
-    if (first.balance !== undefined) {
-      openingBalance = round2(first.balance - first.credit + first.debit);
-      openingBalanceSource = 'inferred';
-    }
-  }
-
-  let closingBalance: number | undefined = printedClosingBalance;
-  let closingBalanceSource: 'printed' | 'last_row' | undefined =
-    printedClosingBalance !== undefined ? 'printed' : undefined;
-
-  if (closingBalance === undefined && ordered.length > 0) {
-    for (let i = ordered.length - 1; i >= 0; i--) {
-      if (ordered[i].balance !== undefined) {
-        closingBalance = ordered[i].balance;
-        closingBalanceSource = 'last_row';
-        break;
-      }
-    }
-  }
-
-  // If we only have 1 row and both opening & closing were inferred from that same row, reconciliation isn't an independent check
-  const hasIndependentCheck =
-    openingBalance !== undefined &&
-    closingBalance !== undefined &&
-    (ordered.length >= 2 || openingBalanceSource === 'printed' || closingBalanceSource === 'printed');
-
-  if (!hasIndependentCheck || openingBalance === undefined || closingBalance === undefined) {
-    return {
-      status: 'unavailable',
-      openingBalance,
-      closingBalance,
-      openingBalanceSource,
-      closingBalanceSource,
-      totalDebits,
-      totalCredits,
-      rowLevelMismatches,
-      chronologicalOrder: detectedOrder,
-    };
-  }
-
-  const expectedClosingBalance = round2(openingBalance + totalCredits - totalDebits);
-  const discrepancy = round2(closingBalance - expectedClosingBalance);
-  const status: BalanceReconciliation['status'] =
-    Math.abs(discrepancy) <= 0.05 && rowLevelMismatches === 0 ? 'matched' : 'mismatch';
-
-  return {
-    status,
-    openingBalance,
-    closingBalance,
-    expectedClosingBalance,
-    openingBalanceSource,
-    closingBalanceSource,
-    totalDebits,
-    totalCredits,
-    discrepancy,
-    rowLevelMismatches,
-    chronologicalOrder: detectedOrder,
-  };
+  return reconcilePreviewRows(params).summary;
 }
 
 function classifySingleAmountDirectionByGeometry(
@@ -1634,6 +1543,9 @@ export interface PdfParseDetailedResult {
   openingBalance?: number;
   closingBalance?: number;
   diagnostics: ExtractionDiagnostics;
+  positionedLines: PdfPositionedLine[];
+  visualColumns: PdfVisualColumnCluster[];
+  perPageGeometry: Array<{ pageNum: number; geometry: PdfColumnGeometry }>;
 }
 
 /**
@@ -2069,6 +1981,21 @@ export function parsePdfStatementWithStrategies(params: {
         ? rec.explicitRefNo
         : parsed.referenceNo;
 
+    // Opening / Brought-Forward / Closing / Carried-Forward Balance Detection:
+    // Never treat opening or closing balance rows as income or expenses!
+    const markerEval = detectBalanceMarkerRole(finalNarration);
+    const rowRole: ParsedRowRole = markerEval.role;
+    let needsManualReview = markerEval.isUncertain;
+    let reviewReason = markerEval.reason;
+
+    if (isNonTransactionRole(rowRole)) {
+      if (balance === undefined) {
+        balance = credit > 0 ? credit : debit > 0 ? debit : undefined;
+      }
+      debit = 0;
+      credit = 0;
+    }
+
     const avgRowOcrConf =
       rec.ocrConfidences.length > 0
         ? Math.round(
@@ -2076,14 +2003,20 @@ export function parsePdfStatementWithStrategies(params: {
           )
         : undefined;
     const isUncertainOcr = avgRowOcrConf !== undefined && avgRowOcrConf < 75;
+    if (isUncertainOcr) {
+      needsManualReview = true;
+      reviewReason = reviewReason || `Low OCR confidence (${avgRowOcrConf}%) — verify fields manually`;
+    }
 
     const validationErrors: string[] = [];
     if (!parseDateToken(rec.parsedDate)) validationErrors.push('Invalid transaction date');
-    if (!Number.isFinite(debit) || !Number.isFinite(credit) || debit < 0 || credit < 0) {
-      validationErrors.push('Invalid transaction amount');
+    if (!isNonTransactionRole(rowRole)) {
+      if (!Number.isFinite(debit) || !Number.isFinite(credit) || debit < 0 || credit < 0) {
+        validationErrors.push('Invalid transaction amount');
+      }
+      if (debit === 0 && credit === 0) validationErrors.push('Amount is zero');
+      if (debit > 0 && credit > 0) validationErrors.push('Both debit and credit populated');
     }
-    if (debit === 0 && credit === 0) validationErrors.push('Amount is zero');
-    if (debit > 0 && credit > 0) validationErrors.push('Both debit and credit populated');
 
     const baseSig = `${rec.parsedDate}|${debit.toFixed(2)}|${credit.toFixed(2)}|${
       resolvedRef || finalNarration.toLowerCase()
@@ -2104,13 +2037,66 @@ export function parsePdfStatementWithStrategies(params: {
 
     const isDuplicate = existingHashes.has(dedupeHash);
 
+    const lastAmtTok =
+      rec.amountTokens.length >= 2 ? rec.amountTokens[rec.amountTokens.length - 1] : undefined;
+    const txAmtTok =
+      rec.amountTokens.length >= 2 ? rec.amountTokens[rec.amountTokens.length - 2] : rec.amountTokens[0];
+    const columnPositions: PdfColumnPositions = {
+      dateX: geom.dateX !== undefined ? Math.round(geom.dateX) : undefined,
+      descX: geom.narrationX !== undefined ? Math.round(geom.narrationX) : undefined,
+      refX: geom.refX !== undefined ? Math.round(geom.refX) : undefined,
+      debitX:
+        debit > 0 && txAmtTok?.xCenter !== undefined
+          ? Math.round(txAmtTok.xCenter)
+          : geom.debitX !== undefined
+            ? Math.round(geom.debitX)
+            : undefined,
+      creditX:
+        credit > 0 && txAmtTok?.xCenter !== undefined
+          ? Math.round(txAmtTok.xCenter)
+          : geom.creditX !== undefined
+            ? Math.round(geom.creditX)
+            : undefined,
+      amountX:
+        txAmtTok?.xCenter !== undefined
+          ? Math.round(txAmtTok.xCenter)
+          : geom.amountX !== undefined
+            ? Math.round(geom.amountX)
+            : undefined,
+      balanceX:
+        lastAmtTok?.xCenter !== undefined
+          ? Math.round(lastAmtTok.xCenter)
+          : geom.balanceX !== undefined
+            ? Math.round(geom.balanceX)
+            : undefined,
+    };
+
+    const extractionConfidence =
+      avgRowOcrConf !== undefined
+        ? avgRowOcrConf
+        : validationErrors.length > 0
+          ? 35
+          : needsManualReview
+            ? 60
+            : geom.amountMode !== 'unknown'
+              ? 92
+              : 80;
+
+    const strategyLabel = forceBankStrategy ? `${strategy.name} (Manual Override)` : strategy.name;
+
     previews.push({
       tempId: generateId('pdfrow'),
       date: rec.parsedDate,
       valueDate: rec.valueDate,
       originalNarration: finalNarration,
       description: parsed.description,
-      beneficiary: parsed.beneficiary,
+      beneficiary: isNonTransactionRole(rowRole)
+        ? rowRole === 'opening_balance'
+          ? 'Opening Balance (Excluded)'
+          : rowRole === 'closing_balance'
+            ? 'Closing Balance (Excluded)'
+            : 'Carried Forward (Excluded)'
+        : parsed.beneficiary,
       upiId: parsed.upiId,
       referenceNo: resolvedRef,
       debit,
@@ -2119,29 +2105,47 @@ export function parsePdfStatementWithStrategies(params: {
       transactionType: parsed.transactionType,
       dedupeHash,
       isDuplicate,
-      // Do not auto-select low-confidence OCR rows so the user reviews them manually first
-      selected: !isDuplicate && validationErrors.length === 0 && !isUncertainOcr,
+      // Do not auto-select non-transaction markers, low-confidence OCR, or uncertain rows
+      selected:
+        !isDuplicate &&
+        validationErrors.length === 0 &&
+        !isUncertainOcr &&
+        !isNonTransactionRole(rowRole) &&
+        !needsManualReview,
       validationErrors,
       categoryConfidence: 'uncategorized',
       pageNum: rec.pageNum,
       rawRowText: rec.rawLines.join(' '),
       ocrConfidence: avgRowOcrConf,
       isUncertainOcr,
+      rowRole,
+      needsManualReview,
+      reviewReason,
+      extractionConfidence,
+      parserStrategy: strategyLabel,
+      columnPositions,
     });
   }
 
-  const validCount = previews.filter((r) => r.validationErrors.length === 0).length;
-  const invalidCount = previews.length - validCount;
-  const duplicateCount = previews.filter((r) => r.isDuplicate).length;
-
-  const balanceReconciliation = computeBalanceReconciliation({
+  const reconciled = reconcilePreviewRows({
     rows: previews,
     printedOpeningBalance: openingBalance,
     printedClosingBalance,
     chronologicalOrder,
   });
 
-  if (previews.length === 0) {
+  const reconciledRows = reconciled.rows;
+  const balanceReconciliation = reconciled.summary;
+
+  const validCount = reconciledRows.filter(
+    (r) => !isNonTransactionRole(r.rowRole) && r.validationErrors.length === 0
+  ).length;
+  const invalidCount = reconciledRows.filter(
+    (r) => !isNonTransactionRole(r.rowRole) && r.validationErrors.length > 0
+  ).length;
+  const duplicateCount = reconciledRows.filter((r) => r.isDuplicate).length;
+
+  if (reconciledRows.length === 0) {
     parsingErrors.push(
       'No valid transaction rows could be extracted from this PDF statement.'
     );
@@ -2156,7 +2160,7 @@ export function parsePdfStatementWithStrategies(params: {
       `${unrecognizedRows.length} unrecognized row${unrecognizedRows.length === 1 ? '' : 's'} could not be matched cleanly — inspect below to ensure no transactions were missed.`
     );
   }
-  const uncertainOcrCount = previews.filter((r) => r.isUncertainOcr).length;
+  const uncertainOcrCount = reconciledRows.filter((r) => r.isUncertainOcr).length;
   if (uncertainOcrCount > 0) {
     parsingErrors.push(
       `${uncertainOcrCount} OCR-extracted row${uncertainOcrCount === 1 ? '' : 's'} had low confidence (<75%) and were deselected for manual verification.`
@@ -2170,7 +2174,7 @@ export function parsePdfStatementWithStrategies(params: {
 
   // Strictly consistent diagnostic counters:
   // totalRowsDetected === successfullyParsed + unrecognizedRows.length
-  // successfullyParsed === validCount + invalidCount
+  // successfullyParsed === validCount + invalidCount (plus any non-transaction marker rows)
   const diagnostics: ExtractionDiagnostics = {
     fileType: 'pdf',
     detectedBank: strategy.bankCode,
@@ -2179,8 +2183,8 @@ export function parsePdfStatementWithStrategies(params: {
     totalPages,
     pagesProcessed,
     rawLinesExtracted: lines.length,
-    totalRowsDetected: previews.length + unrecognizedRows.length,
-    successfullyParsed: previews.length,
+    totalRowsDetected: reconciledRows.length + unrecognizedRows.length,
+    successfullyParsed: reconciledRows.length,
     validCount,
     invalidCount,
     skippedRows,
@@ -2192,16 +2196,24 @@ export function parsePdfStatementWithStrategies(params: {
     balanceReconciliation,
   };
 
+  const visualColumns = detectPdfVisualColumns(lines, primary);
+  const perPageGeometry = Array.from(byPage.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([pageNum, geometry]) => ({ pageNum, geometry }));
+
   return {
-    rows: previews,
+    rows: reconciledRows,
     detectedColumns: {
       debitX: primary.debitX,
       creditX: primary.creditX,
       amountX: primary.amountX,
       balanceX: primary.balanceX,
     },
-    openingBalance: balanceReconciliation.openingBalance,
+    openingBalance: reconciled.effectiveOpeningBalance,
     closingBalance: balanceReconciliation.closingBalance,
     diagnostics,
+    positionedLines: lines,
+    visualColumns,
+    perPageGeometry,
   };
 }

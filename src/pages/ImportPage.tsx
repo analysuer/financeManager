@@ -1,14 +1,20 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useLiveQuery } from 'dexie-react-hooks';
 import {
   AlertTriangle,
   ArrowLeftRight,
+  Ban,
+  BookmarkCheck,
+  Bug,
   CheckCircle2,
+  Columns3,
   Download,
   FileSpreadsheet,
   FileText,
   FileUp,
   Lock,
   Plus,
+  RotateCcw,
   ScanLine,
   ShieldCheck,
   ChevronDown,
@@ -25,19 +31,22 @@ import type {
   ExtractionDiagnostics,
   NavPage,
   ParsedRowPreview,
+  PdfParserConfig,
   Transaction,
   UnrecognizedRow,
 } from '../types/finance';
 import {
   buildPreviewRowsFromTabularWithDiagnostics,
   buildTabularDataAtHeaderRow,
-  computeBalanceReconciliation,
   generateSampleBankCsv,
   inferColumnMapping,
+  isNonTransactionRole,
   parseCsvFile,
   parseExcelFile,
   parsePdfFile,
+  parsePdfWithManualConfig,
   recomputePreviewDuplicates,
+  reconcilePreviewRows,
   runLocalPdfOcr,
   type ColumnMapping,
   type PdfExtractionResult,
@@ -52,6 +61,8 @@ import { downloadBlob, formatINR, generateId } from '../lib/utils';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
 import { Button } from '../components/ui/button';
 import { Input, Label, SelectNative } from '../components/ui/input';
+import { PdfDebugPanel } from '../components/PdfDebugPanel';
+import { PdfManualColumnMapper } from '../components/PdfManualColumnMapper';
 
 interface ImportPageProps {
   accounts: BankAccount[];
@@ -62,7 +73,15 @@ interface ImportPageProps {
   onNavigate: (page: NavPage) => void;
 }
 
-type BankSelection = 'AUTO' | BankCode;
+type BankSelection = 'AUTO' | BankCode | `CUSTOM:${string}`;
+type PreviewFilterMode =
+  | 'all'
+  | 'valid'
+  | 'mismatches'
+  | 'review'
+  | 'excluded'
+  | 'duplicates'
+  | 'errors';
 
 const BANK_PRESETS: Array<{ code: BankCode; label: string; color: string }> = [
   { code: 'SLICE', label: 'Slice Bank (Slice SFB)', color: '#7c3aed' },
@@ -132,14 +151,20 @@ export function ImportPage({
   const [showDiagnosticsDetails, setShowDiagnosticsDetails] = useState(false);
   const [pdfPassword, setPdfPassword] = useState('');
   const [showRawPdfText, setShowRawPdfText] = useState(false);
+  const [showPdfDebug, setShowPdfDebug] = useState(false);
+  const [showManualPdfMapper, setShowManualPdfMapper] = useState(false);
+  const [activeCustomConfigId, setActiveCustomConfigId] = useState<string | null>(null);
   const [ocrProgress, setOcrProgress] = useState<{ active: boolean; status: string; pct: number }>({
     active: false,
     status: '',
     pct: 0,
   });
 
+  const savedPdfConfigs =
+    useLiveQuery(() => db.pdfParserConfigs.orderBy('createdAt').reverse().toArray(), []) ?? [];
+
   const [previewRows, setPreviewRows] = useState<ParsedRowPreview[]>([]);
-  const [previewFilter, setPreviewFilter] = useState<'all' | 'valid' | 'duplicates' | 'errors'>('all');
+  const [previewFilter, setPreviewFilter] = useState<PreviewFilterMode>('all');
   const [isProcessing, setIsProcessing] = useState(false);
   const [importSummary, setImportSummary] = useState<{
     imported: number;
@@ -150,6 +175,23 @@ export function ImportPage({
   } | null>(null);
 
   const categoryMap = useMemo(() => new Map(categories.map((c) => [c.id, c])), [categories]);
+
+  const resolveSelectedCustomConfig = (sel: BankSelection): PdfParserConfig | undefined => {
+    if (!sel.startsWith('CUSTOM:')) return undefined;
+    const id = sel.slice('CUSTOM:'.length);
+    return savedPdfConfigs.find((c) => c.id === id);
+  };
+
+  const resolveBankCodeFromSelection = (
+    sel: BankSelection,
+    fallback?: BankCode
+  ): BankCode | undefined => {
+    if (sel === 'AUTO') return fallback;
+    if (sel.startsWith('CUSTOM:')) {
+      return resolveSelectedCustomConfig(sel)?.bankCode || fallback;
+    }
+    return sel as BankCode;
+  };
 
   // Keep selectedAccountId strictly synced to real accounts (never pointing at a hidden demo account!)
   useEffect(() => {
@@ -225,17 +267,24 @@ export function ImportPage({
     setPdfResult(null);
     setExtractionDiagnostics(null);
     setShowDiagnosticsDetails(false);
+    setShowPdfDebug(false);
+    setShowManualPdfMapper(false);
+    setActiveCustomConfigId(null);
     setPdfPassword('');
     setShowRawPdfText(false);
     setTabularData(null);
     setPreviewRows([]);
     setPreviewFilter('all');
 
-    // Use manual bank override if explicitly selected; otherwise let PDF content detection decide (filename is only a soft tiebreaker)
+    // Use manual bank override or saved custom PDF parser config if selected
+    const customConfig = resolveSelectedCustomConfig(bankPreset);
     const filenameGuess = guessBankFromFilename(selectedFile.name);
-    const forceBankStrategy = bankPreset !== 'AUTO';
-    const pdfBankHint: BankCode | undefined = forceBankStrategy ? bankPreset : filenameGuess;
-    const tabularBankHint: BankCode = forceBankStrategy ? bankPreset : filenameGuess || 'GENERIC';
+    const forceBankStrategy = bankPreset !== 'AUTO' && !customConfig;
+    const pdfBankHint: BankCode | undefined = customConfig
+      ? customConfig.bankCode
+      : resolveBankCodeFromSelection(bankPreset, filenameGuess);
+    const tabularBankHint: BankCode =
+      resolveBankCodeFromSelection(bankPreset, filenameGuess) || 'GENERIC';
 
     setIsProcessing(true);
     try {
@@ -268,13 +317,45 @@ export function ImportPage({
           pdfBankHint,
           forceBankStrategy
         );
-        setPdfResult(res);
-        setExtractionDiagnostics(res.diagnostics);
-        if (res.parsedRows.length > 0) {
-          setPreviewRows(enrichPreviewWithRules(res.parsedRows));
-          setStep('preview');
+        if (customConfig && res.positionedLines && res.positionedLines.length > 0 && !res.isPasswordProtected) {
+          const manualRes = parsePdfWithManualConfig({
+            lines: res.positionedLines,
+            config: customConfig,
+            accountId: selectedAccountId,
+            existingHashes,
+            pageCount: res.pageCount,
+          });
+          const mergedRes: PdfExtractionResult = {
+            ...res,
+            parsedRows: manualRes.rows,
+            detectedColumns: manualRes.detectedColumns,
+            openingBalance: manualRes.openingBalance,
+            closingBalance: manualRes.closingBalance,
+            diagnostics: manualRes.diagnostics,
+            warning:
+              manualRes.rows.length === 0
+                ? `Custom parser "${customConfig.name}" extracted 0 rows. Open Manual Column Mapping or PDF Debug Mode to adjust X-ranges.`
+                : undefined,
+          };
+          setPdfResult(mergedRes);
+          setExtractionDiagnostics(manualRes.diagnostics);
+          setActiveCustomConfigId(customConfig.id);
+          if (manualRes.rows.length > 0) {
+            setPreviewRows(enrichPreviewWithRules(manualRes.rows));
+            setStep('preview');
+          } else {
+            setShowManualPdfMapper(true);
+            setStep('map');
+          }
         } else {
-          setStep('map');
+          setPdfResult(res);
+          setExtractionDiagnostics(res.diagnostics);
+          if (res.parsedRows.length > 0) {
+            setPreviewRows(enrichPreviewWithRules(res.parsedRows));
+            setStep('preview');
+          } else {
+            setStep('map');
+          }
         }
       }
     } catch (err) {
@@ -289,14 +370,92 @@ export function ImportPage({
     }
   };
 
+  const handleApplyManualPdfConfig = async (config: PdfParserConfig) => {
+    if (!pdfResult || !pdfResult.positionedLines || pdfResult.positionedLines.length === 0) {
+      toast.error('No extracted PDF lines available to reprocess.');
+      return;
+    }
+    const existingHashes = await getExistingHashesForAccount(selectedAccountId);
+    const manualRes = parsePdfWithManualConfig({
+      lines: pdfResult.positionedLines,
+      config,
+      accountId: selectedAccountId,
+      existingHashes,
+      pageCount: pdfResult.pageCount,
+    });
+
+    const updatedPdfResult: PdfExtractionResult = {
+      ...pdfResult,
+      parsedRows: manualRes.rows,
+      detectedColumns: manualRes.detectedColumns,
+      openingBalance: manualRes.openingBalance,
+      closingBalance: manualRes.closingBalance,
+      diagnostics: manualRes.diagnostics,
+      warning:
+        manualRes.rows.length === 0
+          ? `Custom column mapping "${config.name}" matched 0 rows. Inspect X-coordinates in PDF Debug Mode and widen/adjust column ranges.`
+          : manualRes.diagnostics.balanceReconciliation.status === 'mismatch' &&
+              manualRes.diagnostics.balanceReconciliation.discrepancy !== undefined
+            ? `Reprocessed with "${config.name}". Balance reconciliation flagged a ₹${Math.abs(
+                manualRes.diagnostics.balanceReconciliation.discrepancy
+              ).toFixed(2)} discrepancy across ${
+                manualRes.diagnostics.balanceReconciliation.rowLevelMismatches
+              } row(s).`
+            : undefined,
+    };
+
+    setPdfResult(updatedPdfResult);
+    setExtractionDiagnostics(manualRes.diagnostics);
+    setActiveCustomConfigId(config.id);
+    if (savedPdfConfigs.some((c) => c.id === config.id)) {
+      setBankPreset(`CUSTOM:${config.id}`);
+    }
+
+    if (manualRes.rows.length > 0) {
+      setPreviewRows(enrichPreviewWithRules(manualRes.rows));
+      setPreviewFilter('all');
+      setShowManualPdfMapper(false);
+      setStep('preview');
+      toast.success(
+        `Reprocessed PDF with "${config.name}": ${manualRes.diagnostics.validCount} valid row${
+          manualRes.diagnostics.validCount === 1 ? '' : 's'
+        } extracted.`
+      );
+    } else {
+      setPreviewRows([]);
+      toast.warning(`"${config.name}" extracted 0 rows — adjust X-ranges using PDF Debug Mode.`);
+    }
+  };
+
+  const handleSavePdfConfig = async (config: PdfParserConfig) => {
+    await db.pdfParserConfigs.put(config);
+    setBankPreset(`CUSTOM:${config.id}`);
+    toast.success(`Saved reusable PDF parser config "${config.name}" locally.`);
+  };
+
+  const handleDeletePdfConfig = async (id: string) => {
+    await db.pdfParserConfigs.delete(id);
+    if (activeCustomConfigId === id) setActiveCustomConfigId(null);
+    if (bankPreset === `CUSTOM:${id}`) setBankPreset('AUTO');
+    toast.info('Deleted saved PDF parser configuration.');
+  };
+
   const handleReparsePdfWithBank = async (nextSelection: BankSelection) => {
     setBankPreset(nextSelection);
     if (!file || fileType !== 'pdf') return;
 
-    const forceBankStrategy = nextSelection !== 'AUTO';
-    const pdfBankHint: BankCode | undefined = forceBankStrategy
-      ? nextSelection
-      : guessBankFromFilename(file.name);
+    const customConfig = resolveSelectedCustomConfig(nextSelection);
+    if (customConfig && pdfResult?.positionedLines && pdfResult.positionedLines.length > 0) {
+      await handleApplyManualPdfConfig(customConfig);
+      return;
+    }
+
+    setActiveCustomConfigId(null);
+    const forceBankStrategy = nextSelection !== 'AUTO' && !nextSelection.startsWith('CUSTOM:');
+    const pdfBankHint: BankCode | undefined = resolveBankCodeFromSelection(
+      nextSelection,
+      guessBankFromFilename(file.name)
+    );
 
     setIsProcessing(true);
     try {
@@ -339,10 +498,12 @@ export function ImportPage({
   const handleUnlockPdfWithPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!file || !pdfPassword.trim()) return;
-    const forceBankStrategy = bankPreset !== 'AUTO';
-    const pdfBankHint: BankCode | undefined = forceBankStrategy
-      ? bankPreset
-      : guessBankFromFilename(file.name);
+    const customConfig = resolveSelectedCustomConfig(bankPreset);
+    const forceBankStrategy = bankPreset !== 'AUTO' && !customConfig;
+    const pdfBankHint: BankCode | undefined = resolveBankCodeFromSelection(
+      bankPreset,
+      guessBankFromFilename(file.name)
+    );
 
     setIsProcessing(true);
     try {
@@ -386,7 +547,7 @@ export function ImportPage({
   const handleSheetChange = async (newSheet: string) => {
     if (!file) return;
     const tabularHint: BankCode =
-      bankPreset !== 'AUTO' ? bankPreset : guessBankFromFilename(file.name) || 'GENERIC';
+      resolveBankCodeFromSelection(bankPreset, guessBankFromFilename(file.name)) || 'GENERIC';
     setIsProcessing(true);
     try {
       const data = await parseExcelFile(file, newSheet);
@@ -402,9 +563,8 @@ export function ImportPage({
   const handleHeaderRowChange = (newHeaderIdx: number) => {
     if (!tabularData) return;
     const tabularHint: BankCode =
-      bankPreset !== 'AUTO'
-        ? bankPreset
-        : (file ? guessBankFromFilename(file.name) : undefined) || 'GENERIC';
+      resolveBankCodeFromSelection(bankPreset, file ? guessBankFromFilename(file.name) : undefined) ||
+      'GENERIC';
     const rebuilt = buildTabularDataAtHeaderRow(
       tabularData.rawMatrix,
       newHeaderIdx,
@@ -435,9 +595,8 @@ export function ImportPage({
     }
 
     const tabularBankCode: BankCode =
-      bankPreset !== 'AUTO'
-        ? bankPreset
-        : (file ? guessBankFromFilename(file.name) : undefined) || 'GENERIC';
+      resolveBankCodeFromSelection(bankPreset, file ? guessBankFromFilename(file.name) : undefined) ||
+      'GENERIC';
 
     const existingHashes = await getExistingHashesForAccount(selectedAccountId);
     const { rows: built, diagnostics } = buildPreviewRowsFromTabularWithDiagnostics({
@@ -465,10 +624,12 @@ export function ImportPage({
 
   const handleRunLocalOcr = async () => {
     if (!file) return;
-    const forceBankStrategy = bankPreset !== 'AUTO';
-    const pdfBankHint: BankCode | undefined = forceBankStrategy
-      ? bankPreset
-      : guessBankFromFilename(file.name);
+    const customConfig = resolveSelectedCustomConfig(bankPreset);
+    const forceBankStrategy = bankPreset !== 'AUTO' && !customConfig;
+    const pdfBankHint: BankCode | undefined = resolveBankCodeFromSelection(
+      bankPreset,
+      guessBankFromFilename(file.name)
+    );
 
     setOcrProgress({ active: true, status: 'Inspecting pages for OCR...', pct: 5 });
     try {
@@ -551,59 +712,7 @@ export function ImportPage({
     toast.info('Moved unrecognized row to the top of the preview table for inline editing.');
   };
 
-  const updatePreviewRow = async (tempId: string, patch: Partial<ParsedRowPreview>) => {
-    const existingHashes = await getExistingHashesForAccount(selectedAccountId);
-    setPreviewRows((prev) => {
-      const updated = prev.map((row) => (row.tempId === tempId ? { ...row, ...patch } : row));
-      // If editing selection or category only, skip full duplicate recomputation
-      if (
-        patch.date === undefined &&
-        patch.debit === undefined &&
-        patch.credit === undefined &&
-        patch.originalNarration === undefined
-      ) {
-        return updated;
-      }
-      return recomputePreviewDuplicates(updated, selectedAccountId, existingHashes);
-    });
-  };
-
-  const handleSwapRowDebitCredit = async (tempId: string) => {
-    const row = previewRows.find((r) => r.tempId === tempId);
-    if (!row) return;
-    await updatePreviewRow(tempId, { debit: row.credit, credit: row.debit });
-  };
-
-  const handleSwapAllDebitCredit = async () => {
-    const existingHashes = await getExistingHashesForAccount(selectedAccountId);
-    const swapped = previewRows.map((r) => ({ ...r, debit: r.credit, credit: r.debit }));
-    setPreviewRows(recomputePreviewDuplicates(swapped, selectedAccountId, existingHashes));
-    toast.info('Swapped Debit and Credit values across all preview rows.');
-  };
-
-  const previewStats = useMemo(() => {
-    let selected = 0;
-    let duplicates = 0;
-    let invalid = 0;
-    let validCount = 0;
-    let totalDebit = 0;
-    let totalCredit = 0;
-
-    for (const r of previewRows) {
-      if (r.isDuplicate) duplicates++;
-      if (r.validationErrors.length > 0) invalid++;
-      if (!r.isDuplicate && r.validationErrors.length === 0) validCount++;
-      if (r.selected && r.validationErrors.length === 0) {
-        selected++;
-        totalDebit += r.debit;
-        totalCredit += r.credit;
-      }
-    }
-    return { selected, duplicates, invalid, validCount, totalDebit, totalCredit };
-  }, [previewRows]);
-
-  const liveReconciliation = useMemo(() => {
-    if (previewRows.length === 0) return extractionDiagnostics?.balanceReconciliation ?? null;
+  const reconcileRowsWithDiagnostics = (rows: ParsedRowPreview[]): ParsedRowPreview[] => {
     const printedOpening =
       extractionDiagnostics?.balanceReconciliation.openingBalanceSource === 'printed'
         ? extractionDiagnostics.balanceReconciliation.openingBalance
@@ -612,31 +721,202 @@ export function ImportPage({
       extractionDiagnostics?.balanceReconciliation.closingBalanceSource === 'printed'
         ? extractionDiagnostics.balanceReconciliation.closingBalance
         : undefined;
-    return computeBalanceReconciliation({
+    return reconcilePreviewRows({
+      rows,
+      printedOpeningBalance: printedOpening,
+      printedClosingBalance: printedClosing,
+      chronologicalOrder: extractionDiagnostics?.balanceReconciliation.chronologicalOrder,
+    }).rows;
+  };
+
+  const updatePreviewRow = async (tempId: string, patch: Partial<ParsedRowPreview>) => {
+    const existingHashes = await getExistingHashesForAccount(selectedAccountId);
+    setPreviewRows((prev) => {
+      const updated = prev.map((row) => (row.tempId === tempId ? { ...row, ...patch } : row));
+      // If editing selection or category only, skip full duplicate + balance recomputation
+      if (
+        patch.date === undefined &&
+        patch.debit === undefined &&
+        patch.credit === undefined &&
+        patch.balance === undefined &&
+        patch.rowRole === undefined &&
+        patch.originalNarration === undefined
+      ) {
+        return updated;
+      }
+      const deduped = recomputePreviewDuplicates(updated, selectedAccountId, existingHashes);
+      return reconcileRowsWithDiagnostics(deduped);
+    });
+  };
+
+  const handleSwapRowDebitCredit = async (tempId: string) => {
+    const row = previewRows.find((r) => r.tempId === tempId);
+    if (!row || isNonTransactionRole(row.rowRole)) return;
+    await updatePreviewRow(tempId, { debit: row.credit, credit: row.debit });
+  };
+
+  const handleToggleOpeningBalanceRow = async (tempId: string) => {
+    const row = previewRows.find((r) => r.tempId === tempId);
+    if (!row) return;
+    if (row.rowRole === 'opening_balance') {
+      await updatePreviewRow(tempId, {
+        rowRole: 'transaction',
+        needsManualReview: true,
+        reviewReason: 'Restored from Opening Balance — verify debit/credit before selecting',
+        selected: false,
+      });
+      toast.info('Restored row back to transaction role.');
+    } else {
+      const anchorBalance =
+        row.balance !== undefined
+          ? row.balance
+          : row.credit > 0
+            ? row.credit
+            : row.debit > 0
+              ? row.debit
+              : 0;
+      await updatePreviewRow(tempId, {
+        rowRole: 'opening_balance',
+        debit: 0,
+        credit: 0,
+        balance: anchorBalance,
+        selected: false,
+        needsManualReview: false,
+        reviewReason: 'Marked as Opening Balance (excluded from income & expenses)',
+      });
+      toast.success(
+        `Marked row as Opening Balance (${formatINR(anchorBalance)}) and recalculated reconciliation.`
+      );
+    }
+  };
+
+  const handleToggleExcludeRow = async (tempId: string) => {
+    const row = previewRows.find((r) => r.tempId === tempId);
+    if (!row) return;
+    if (row.rowRole === 'excluded_header_footer') {
+      await updatePreviewRow(tempId, {
+        rowRole: 'transaction',
+        selected: !row.isDuplicate && row.validationErrors.length === 0,
+      });
+      toast.info('Restored excluded row.');
+    } else {
+      await updatePreviewRow(tempId, {
+        rowRole: 'excluded_header_footer',
+        selected: false,
+      });
+      toast.info('Excluded row as header/footer (removed from import & balance reconciliation).');
+    }
+  };
+
+  const handleSwapAllDebitCredit = async () => {
+    const existingHashes = await getExistingHashesForAccount(selectedAccountId);
+    const swapped = previewRows.map((r) =>
+      isNonTransactionRole(r.rowRole) ? r : { ...r, debit: r.credit, credit: r.debit }
+    );
+    const deduped = recomputePreviewDuplicates(swapped, selectedAccountId, existingHashes);
+    setPreviewRows(reconcileRowsWithDiagnostics(deduped));
+    toast.info('Swapped Debit and Credit values across all transaction rows and re-reconciled.');
+  };
+
+  const liveReconciliationBundle = useMemo(() => {
+    if (previewRows.length === 0) {
+      return {
+        rows: previewRows,
+        summary: extractionDiagnostics?.balanceReconciliation ?? null,
+      };
+    }
+    const printedOpening =
+      extractionDiagnostics?.balanceReconciliation.openingBalanceSource === 'printed'
+        ? extractionDiagnostics.balanceReconciliation.openingBalance
+        : undefined;
+    const printedClosing =
+      extractionDiagnostics?.balanceReconciliation.closingBalanceSource === 'printed'
+        ? extractionDiagnostics.balanceReconciliation.closingBalance
+        : undefined;
+    const res = reconcilePreviewRows({
       rows: previewRows,
       printedOpeningBalance: printedOpening,
       printedClosingBalance: printedClosing,
       chronologicalOrder: extractionDiagnostics?.balanceReconciliation.chronologicalOrder,
     });
+    return { rows: res.rows, summary: res.summary };
   }, [previewRows, extractionDiagnostics]);
+
+  const reconciledPreviewRows = liveReconciliationBundle.rows;
+  const liveReconciliation = liveReconciliationBundle.summary;
+
+  const previewStats = useMemo(() => {
+    let selected = 0;
+    let duplicates = 0;
+    let invalid = 0;
+    let validCount = 0;
+    let mismatches = 0;
+    let reviewCount = 0;
+    let excludedCount = 0;
+    let totalDebit = 0;
+    let totalCredit = 0;
+
+    for (const r of reconciledPreviewRows) {
+      if (isNonTransactionRole(r.rowRole)) {
+        excludedCount++;
+        continue;
+      }
+      if (r.isDuplicate) duplicates++;
+      if (r.validationErrors.length > 0) invalid++;
+      if (r.reconciliation?.status === 'mismatch') mismatches++;
+      if (r.needsManualReview || r.isUncertainOcr) reviewCount++;
+      if (!r.isDuplicate && r.validationErrors.length === 0) validCount++;
+      if (r.selected && r.validationErrors.length === 0) {
+        selected++;
+        totalDebit += r.debit;
+        totalCredit += r.credit;
+      }
+    }
+    return {
+      selected,
+      duplicates,
+      invalid,
+      validCount,
+      mismatches,
+      reviewCount,
+      excludedCount,
+      totalDebit,
+      totalCredit,
+    };
+  }, [reconciledPreviewRows]);
 
   const displayedPreviewRows = useMemo(() => {
     switch (previewFilter) {
       case 'valid':
-        return previewRows.filter((r) => !r.isDuplicate && r.validationErrors.length === 0);
+        return reconciledPreviewRows.filter(
+          (r) => !isNonTransactionRole(r.rowRole) && !r.isDuplicate && r.validationErrors.length === 0
+        );
+      case 'mismatches':
+        return reconciledPreviewRows.filter((r) => r.reconciliation?.status === 'mismatch');
+      case 'review':
+        return reconciledPreviewRows.filter(
+          (r) => !isNonTransactionRole(r.rowRole) && (r.needsManualReview || r.isUncertainOcr)
+        );
+      case 'excluded':
+        return reconciledPreviewRows.filter((r) => isNonTransactionRole(r.rowRole));
       case 'duplicates':
-        return previewRows.filter((r) => r.isDuplicate);
+        return reconciledPreviewRows.filter((r) => r.isDuplicate);
       case 'errors':
-        return previewRows.filter((r) => r.validationErrors.length > 0);
+        return reconciledPreviewRows.filter(
+          (r) => !isNonTransactionRole(r.rowRole) && r.validationErrors.length > 0
+        );
       default:
-        return previewRows;
+        return reconciledPreviewRows;
     }
-  }, [previewRows, previewFilter]);
+  }, [reconciledPreviewRows, previewFilter]);
 
   const handleConfirmImport = async () => {
-    const validSelected = previewRows.filter((r) => r.selected && r.validationErrors.length === 0);
+    // Strictly never import opening_balance, closing_balance, carried_forward, or excluded_header_footer rows!
+    const validSelected = reconciledPreviewRows.filter(
+      (r) => r.selected && !isNonTransactionRole(r.rowRole) && r.validationErrors.length === 0
+    );
     if (validSelected.length === 0) {
-      toast.error('No valid rows selected for import.');
+      toast.error('No valid transaction rows selected for import.');
       return;
     }
 
@@ -653,12 +933,13 @@ export function ImportPage({
       );
 
       const resolvedBankCode: BankCode =
-        bankPreset !== 'AUTO'
-          ? bankPreset
-          : extractionDiagnostics?.detectedBank || 'GENERIC';
+        resolveBankCodeFromSelection(bankPreset, extractionDiagnostics?.detectedBank) || 'GENERIC';
       const presetObj =
         BANK_PRESETS.find((b) => b.code === resolvedBankCode) ||
         BANK_PRESETS.find((b) => b.code === 'GENERIC')!;
+
+      const detectedOpeningBal =
+        liveReconciliation?.openingBalance ?? pdfResult?.openingBalance ?? 0;
 
       if (workingAccountId === 'new' || !targetAccount) {
         const createdAcc: BankAccount = {
@@ -675,7 +956,7 @@ export function ImportPage({
             newAccountMasked.trim().toUpperCase() ||
             `XXXX${Math.floor(1000 + Math.random() * 9000)}`,
           accountType: 'savings',
-          openingBalance: pdfResult?.openingBalance ?? 0,
+          openingBalance: detectedOpeningBal,
           color: presetObj.color,
           isDemo: false,
           createdAt: new Date().toISOString(),
@@ -853,6 +1134,9 @@ export function ImportPage({
     setPdfResult(null);
     setExtractionDiagnostics(null);
     setShowDiagnosticsDetails(false);
+    setShowPdfDebug(false);
+    setShowManualPdfMapper(false);
+    setActiveCustomConfigId(null);
     setPdfPassword('');
     setShowRawPdfText(false);
     setPreviewRows([]);
@@ -916,14 +1200,25 @@ export function ImportPage({
                   onChange={(e) => setBankPreset(e.target.value as BankSelection)}
                 >
                   <option value="AUTO">Auto-Detect Bank (Recommended)</option>
-                  {BANK_PRESETS.map((b) => (
-                    <option key={b.code} value={b.code}>
-                      {b.label}
-                    </option>
-                  ))}
+                  {savedPdfConfigs.length > 0 && (
+                    <optgroup label="Saved Custom PDF Parser Configs">
+                      {savedPdfConfigs.map((cfg) => (
+                        <option key={cfg.id} value={`CUSTOM:${cfg.id}`}>
+                          Custom: {cfg.name} ({cfg.bankCode})
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  <optgroup label="Built-In Bank Strategies">
+                    {BANK_PRESETS.map((b) => (
+                      <option key={b.code} value={b.code}>
+                        {b.label}
+                      </option>
+                    ))}
+                  </optgroup>
                 </SelectNative>
                 <p className="text-[11px] text-muted-foreground">
-                  Auto-Detect inspects statement headers &amp; structure (never defaults silently to HDFC). You can override the bank parser anytime.
+                  Auto-Detect inspects statement headers &amp; structure. After uploading any PDF, you can open Debug Mode or Manual Column Mapping to save a reusable config for your bank.
                 </p>
               </div>
 
@@ -1261,12 +1556,12 @@ export function ImportPage({
               </div>
             )}
 
-            {/* Manual Parser Strategy Override on Step 2B */}
+            {/* Manual Parser Strategy Override + Debug Mode & Column Mapper Toolbar on Step 2B */}
             {!pdfResult.isPasswordProtected && (
-              <div className="flex flex-col gap-3 rounded-md border border-border bg-secondary/20 p-3.5 sm:flex-row sm:items-end sm:justify-between">
+              <div className="flex flex-col gap-3 rounded-md border border-border bg-secondary/20 p-3.5 lg:flex-row lg:items-end lg:justify-between">
                 <div className="flex-1 space-y-1">
                   <Label htmlFor="step2-parser-strategy" className="text-xs">
-                    Manual Bank / Parser Strategy Override
+                    Manual Bank / Saved PDF Parser Configuration
                   </Label>
                   <SelectNative
                     id="step2-parser-strategy"
@@ -1276,17 +1571,80 @@ export function ImportPage({
                     className="h-8 text-xs sm:max-w-xs"
                   >
                     <option value="AUTO">Auto-Detect Bank</option>
-                    {BANK_PRESETS.map((b) => (
-                      <option key={b.code} value={b.code}>
-                        {b.label}
-                      </option>
-                    ))}
+                    {savedPdfConfigs.length > 0 && (
+                      <optgroup label="Saved Custom PDF Parser Configs">
+                        {savedPdfConfigs.map((cfg) => (
+                          <option key={cfg.id} value={`CUSTOM:${cfg.id}`}>
+                            Custom: {cfg.name} ({cfg.bankCode})
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    <optgroup label="Built-In Bank Strategies">
+                      {BANK_PRESETS.map((b) => (
+                        <option key={b.code} value={b.code}>
+                          {b.label}
+                        </option>
+                      ))}
+                    </optgroup>
                   </SelectNative>
                 </div>
-                <div className="text-[11px] text-muted-foreground">
-                  Active parser: <span className="font-medium text-foreground">{pdfResult.diagnostics.strategyUsed}</span>
+                <div className="flex flex-wrap items-center gap-2">
+                  {pdfResult.positionedLines && pdfResult.positionedLines.length > 0 && (
+                    <Button
+                      type="button"
+                      variant={showManualPdfMapper ? 'default' : 'outline'}
+                      size="sm"
+                      className="h-8 whitespace-nowrap"
+                      onClick={() => setShowManualPdfMapper((v) => !v)}
+                    >
+                      <Columns3 className="h-3.5 w-3.5" />
+                      Manual Column Mapping
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    variant={showPdfDebug ? 'default' : 'outline'}
+                    size="sm"
+                    className="h-8 whitespace-nowrap"
+                    onClick={() => setShowPdfDebug((v) => !v)}
+                  >
+                    <Bug className="h-3.5 w-3.5" />
+                    PDF Debug Mode
+                  </Button>
                 </div>
               </div>
+            )}
+
+            {/* Inline Manual Column Mapper on Step 2B */}
+            {showManualPdfMapper &&
+              !pdfResult.isPasswordProtected &&
+              pdfResult.positionedLines &&
+              pdfResult.positionedLines.length > 0 && (
+                <PdfManualColumnMapper
+                  positionedLines={pdfResult.positionedLines}
+                  visualColumns={pdfResult.visualColumns || []}
+                  detectedBank={pdfResult.diagnostics.detectedBank}
+                  pageCount={pdfResult.pageCount}
+                  accountId={selectedAccountId}
+                  savedConfigs={savedPdfConfigs}
+                  activeConfigId={activeCustomConfigId}
+                  onApplyConfig={handleApplyManualPdfConfig}
+                  onSaveConfig={handleSavePdfConfig}
+                  onDeleteConfig={handleDeletePdfConfig}
+                  onClose={() => setShowManualPdfMapper(false)}
+                />
+              )}
+
+            {/* Inline PDF Extraction Debug Mode on Step 2B */}
+            {showPdfDebug && !pdfResult.isPasswordProtected && (
+              <PdfDebugPanel
+                pdfResult={pdfResult}
+                diagnostics={pdfResult.diagnostics}
+                previewRows={reconciledPreviewRows}
+                onPromoteUnrecognizedRow={handlePromoteUnrecognizedRow}
+                onOpenManualMapper={() => setShowManualPdfMapper(true)}
+              />
             )}
 
             {/* Extraction Diagnostics Summary on 0-row PDF */}
@@ -1426,22 +1784,59 @@ export function ImportPage({
             </div>
             <div className="flex flex-wrap shrink-0 items-center gap-2">
               {fileType === 'pdf' && (
-                <SelectNative
-                  value={bankPreset}
-                  onChange={(e) => handleReparsePdfWithBank(e.target.value as BankSelection)}
-                  className="h-8 w-44 text-xs"
-                  aria-label="PDF bank parser strategy"
-                  disabled={isProcessing || ocrProgress.active}
-                >
-                  <option value="AUTO">
-                    Parser: Auto ({extractionDiagnostics?.detectedBank || 'Detect'})
-                  </option>
-                  {BANK_PRESETS.map((b) => (
-                    <option key={b.code} value={b.code}>
-                      Parser: {b.code}
+                <>
+                  <SelectNative
+                    value={bankPreset}
+                    onChange={(e) => handleReparsePdfWithBank(e.target.value as BankSelection)}
+                    className="h-8 w-44 text-xs"
+                    aria-label="PDF bank parser strategy"
+                    disabled={isProcessing || ocrProgress.active}
+                  >
+                    <option value="AUTO">
+                      Parser: Auto ({extractionDiagnostics?.detectedBank || 'Detect'})
                     </option>
-                  ))}
-                </SelectNative>
+                    {savedPdfConfigs.length > 0 && (
+                      <optgroup label="Saved Custom Configs">
+                        {savedPdfConfigs.map((cfg) => (
+                          <option key={cfg.id} value={`CUSTOM:${cfg.id}`}>
+                            Custom: {cfg.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    <optgroup label="Built-In Strategies">
+                      {BANK_PRESETS.map((b) => (
+                        <option key={b.code} value={b.code}>
+                          Parser: {b.code}
+                        </option>
+                      ))}
+                    </optgroup>
+                  </SelectNative>
+                  {pdfResult?.positionedLines && pdfResult.positionedLines.length > 0 && (
+                    <Button
+                      type="button"
+                      variant={showManualPdfMapper ? 'default' : 'outline'}
+                      size="sm"
+                      className="whitespace-nowrap"
+                      onClick={() => setShowManualPdfMapper((v) => !v)}
+                    >
+                      <Columns3 className="h-3.5 w-3.5" />
+                      Map Columns
+                    </Button>
+                  )}
+                  {pdfResult && (
+                    <Button
+                      type="button"
+                      variant={showPdfDebug ? 'default' : 'outline'}
+                      size="sm"
+                      className="whitespace-nowrap"
+                      onClick={() => setShowPdfDebug((v) => !v)}
+                    >
+                      <Bug className="h-3.5 w-3.5" />
+                      Debug Mode
+                    </Button>
+                  )}
+                </>
               )}
               {realAccounts.length > 0 && (
                 <SelectNative
@@ -1461,6 +1856,7 @@ export function ImportPage({
               <Button
                 variant="outline"
                 size="sm"
+                className="whitespace-nowrap"
                 onClick={handleSwapAllDebitCredit}
                 title="Swap Debit and Credit columns on all rows if bank signs were inverted"
               >
@@ -1472,6 +1868,7 @@ export function ImportPage({
               </Button>
               <Button
                 size="sm"
+                className="whitespace-nowrap"
                 onClick={handleConfirmImport}
                 disabled={isProcessing || previewStats.selected === 0}
               >
@@ -1484,6 +1881,37 @@ export function ImportPage({
           </CardHeader>
 
           <CardContent className="space-y-4">
+            {/* Inline Manual Column Mapper on Step 3 */}
+            {showManualPdfMapper &&
+              fileType === 'pdf' &&
+              pdfResult?.positionedLines &&
+              pdfResult.positionedLines.length > 0 && (
+                <PdfManualColumnMapper
+                  positionedLines={pdfResult.positionedLines}
+                  visualColumns={pdfResult.visualColumns || []}
+                  detectedBank={extractionDiagnostics?.detectedBank || 'GENERIC'}
+                  pageCount={pdfResult.pageCount}
+                  accountId={selectedAccountId}
+                  savedConfigs={savedPdfConfigs}
+                  activeConfigId={activeCustomConfigId}
+                  onApplyConfig={handleApplyManualPdfConfig}
+                  onSaveConfig={handleSavePdfConfig}
+                  onDeleteConfig={handleDeletePdfConfig}
+                  onClose={() => setShowManualPdfMapper(false)}
+                />
+              )}
+
+            {/* Inline PDF Debug Mode Panel on Step 3 */}
+            {showPdfDebug && fileType === 'pdf' && pdfResult && (
+              <PdfDebugPanel
+                pdfResult={pdfResult}
+                diagnostics={extractionDiagnostics}
+                previewRows={reconciledPreviewRows}
+                onPromoteUnrecognizedRow={handlePromoteUnrecognizedRow}
+                onOpenManualMapper={() => setShowManualPdfMapper(true)}
+              />
+            )}
+
             {pdfResult?.warning && (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-300/70 bg-amber-50/60 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
                 <span>{pdfResult.warning}</span>
@@ -1691,17 +2119,24 @@ export function ImportPage({
             <div className="flex flex-wrap items-center justify-between gap-4 border-y border-border py-2.5 text-xs">
               <div className="flex flex-wrap items-center gap-1">
                 {[
-                  { id: 'all', label: `All (${previewRows.length})` },
-                  { id: 'valid', label: `Valid (${previewStats.validCount})` },
-                  { id: 'duplicates', label: `Duplicates (${previewStats.duplicates})` },
-                  { id: 'errors', label: `Errors (${previewStats.invalid})` },
+                  { id: 'all' as const, label: `All (${reconciledPreviewRows.length})` },
+                  { id: 'valid' as const, label: `Valid (${previewStats.validCount})` },
+                  ...(previewStats.mismatches > 0
+                    ? [{ id: 'mismatches' as const, label: `Bal Mismatches (${previewStats.mismatches})` }]
+                    : []),
+                  ...(previewStats.reviewCount > 0
+                    ? [{ id: 'review' as const, label: `Needs Review (${previewStats.reviewCount})` }]
+                    : []),
+                  ...(previewStats.excludedCount > 0
+                    ? [{ id: 'excluded' as const, label: `Opening / Excluded (${previewStats.excludedCount})` }]
+                    : []),
+                  { id: 'duplicates' as const, label: `Duplicates (${previewStats.duplicates})` },
+                  { id: 'errors' as const, label: `Errors (${previewStats.invalid})` },
                 ].map((f) => (
                   <button
                     key={f.id}
                     type="button"
-                    onClick={() =>
-                      setPreviewFilter(f.id as 'all' | 'valid' | 'duplicates' | 'errors')
-                    }
+                    onClick={() => setPreviewFilter(f.id)}
                     className={`rounded px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors ${
                       previewFilter === f.id
                         ? 'bg-primary text-primary-foreground'
@@ -1733,7 +2168,11 @@ export function ImportPage({
                     setPreviewRows((prev) =>
                       prev.map((r) => ({
                         ...r,
-                        selected: !r.isDuplicate && r.validationErrors.length === 0,
+                        selected:
+                          !isNonTransactionRole(r.rowRole) &&
+                          !r.isDuplicate &&
+                          r.validationErrors.length === 0 &&
+                          !r.isUncertainOcr,
                       }))
                     )
                   }
@@ -1743,8 +2182,8 @@ export function ImportPage({
               </div>
             </div>
 
-            {/* Editable Preview Grid */}
-            <div className="max-h-[520px] overflow-auto rounded-md border border-border">
+            {/* Editable Preview Grid with Running Balance, Reconciliation & Row Role Controls */}
+            <div className="max-h-[540px] overflow-auto rounded-md border border-border">
               <table className="w-full text-left text-xs">
                 <thead className="sticky top-0 z-10 border-b border-border bg-secondary text-muted-foreground">
                   <tr>
@@ -1753,10 +2192,10 @@ export function ImportPage({
                         type="checkbox"
                         aria-label="Toggle visible rows"
                         checked={
-                          displayedPreviewRows.length > 0 &&
-                          displayedPreviewRows.every(
-                            (r) => r.selected || r.validationErrors.length > 0
-                          )
+                          displayedPreviewRows.filter((r) => !isNonTransactionRole(r.rowRole)).length > 0 &&
+                          displayedPreviewRows
+                            .filter((r) => !isNonTransactionRole(r.rowRole))
+                            .every((r) => r.selected || r.validationErrors.length > 0)
                         }
                         onChange={(e) => {
                           const checked = e.target.checked;
@@ -1764,7 +2203,13 @@ export function ImportPage({
                           setPreviewRows((prev) =>
                             prev.map((r) =>
                               visibleSet.has(r.tempId)
-                                ? { ...r, selected: checked && r.validationErrors.length === 0 }
+                                ? {
+                                    ...r,
+                                    selected:
+                                      checked &&
+                                      !isNonTransactionRole(r.rowRole) &&
+                                      r.validationErrors.length === 0,
+                                  }
                                 : r
                             )
                           );
@@ -1773,166 +2218,299 @@ export function ImportPage({
                       />
                     </th>
                     <th className="px-2.5 py-2.5 font-medium">Date</th>
-                    <th className="px-2.5 py-2.5 font-medium">Beneficiary &amp; Original Narration</th>
+                    <th className="px-2.5 py-2.5 font-medium">Beneficiary, Ref &amp; Original Narration</th>
                     <th className="px-2.5 py-2.5 font-medium">Debit (₹)</th>
                     <th className="px-2.5 py-2.5 font-medium">Credit (₹)</th>
-                    <th className="w-8 px-1 py-2.5 text-center font-medium" title="Swap Debit/Credit">
-                      ⇄
-                    </th>
+                    <th className="px-2.5 py-2.5 font-medium">Balance (₹)</th>
+                    <th className="px-2 py-2.5 text-center font-medium">Row Actions</th>
                     <th className="px-2.5 py-2.5 font-medium">Category</th>
-                    <th className="px-2.5 py-2.5 font-medium">Validation</th>
+                    <th className="px-2.5 py-2.5 font-medium">Validation &amp; Reconciliation</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border">
                   {displayedPreviewRows.length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="px-4 py-10 text-center text-muted-foreground">
+                      <td colSpan={9} className="px-4 py-10 text-center text-muted-foreground">
                         No rows match this preview filter.
                       </td>
                     </tr>
                   ) : (
-                    displayedPreviewRows.map((row) => (
-                      <tr
-                        key={row.tempId}
-                        className={
-                          row.validationErrors.length > 0
-                            ? 'bg-red-50/40 dark:bg-red-950/20'
-                            : row.isDuplicate
-                              ? 'bg-amber-50/40 dark:bg-amber-950/15 opacity-80'
-                              : 'hover:bg-secondary/30'
-                        }
-                      >
-                        <td className="px-3 py-2 align-top">
-                          <input
-                            type="checkbox"
-                            checked={row.selected}
-                            onChange={(e) =>
-                              updatePreviewRow(row.tempId, { selected: e.target.checked })
-                            }
-                            className="mt-1 accent-primary"
-                          />
-                        </td>
-                        <td className="px-2.5 py-2 align-top">
-                          <Input
-                            value={row.date}
-                            onChange={(e) => updatePreviewRow(row.tempId, { date: e.target.value })}
-                            className="h-7 w-28 px-2 font-mono text-xs"
-                            placeholder="YYYY-MM-DD"
-                          />
-                        </td>
-                        <td className="px-2.5 py-2 align-top">
-                          <Input
-                            value={row.beneficiary}
-                            onChange={(e) =>
-                              updatePreviewRow(row.tempId, { beneficiary: e.target.value })
-                            }
-                            className="h-7 min-w-44 px-2 text-xs font-medium"
-                          />
-                          <div
-                            className="mt-1 max-w-md truncate font-mono text-[11px] text-muted-foreground"
-                            title={row.originalNarration}
-                          >
-                            {row.originalNarration}
-                          </div>
-                        </td>
-                        <td className="px-2.5 py-2 align-top">
-                          <Input
-                            type="number"
-                            step="0.01"
-                            value={row.debit || ''}
-                            onChange={(e) =>
-                              updatePreviewRow(row.tempId, {
-                                debit: Math.max(0, Number(e.target.value) || 0),
-                              })
-                            }
-                            className="h-7 w-24 px-2 text-right font-mono text-xs tabular-nums"
-                          />
-                        </td>
-                        <td className="px-2.5 py-2 align-top">
-                          <Input
-                            type="number"
-                            step="0.01"
-                            value={row.credit || ''}
-                            onChange={(e) =>
-                              updatePreviewRow(row.tempId, {
-                                credit: Math.max(0, Number(e.target.value) || 0),
-                              })
-                            }
-                            className="h-7 w-24 px-2 text-right font-mono text-xs tabular-nums"
-                          />
-                        </td>
-                        <td className="px-1 py-2 text-center align-top">
-                          <button
-                            type="button"
-                            onClick={() => handleSwapRowDebitCredit(row.tempId)}
-                            className="rounded p-1 text-muted-foreground hover:bg-secondary hover:text-foreground cursor-pointer"
-                            title="Swap Debit and Credit for this row"
-                            aria-label="Swap debit and credit"
-                          >
-                            <ArrowLeftRight className="h-3.5 w-3.5" />
-                          </button>
-                        </td>
-                        <td className="px-2.5 py-2 align-top">
-                          <SelectNative
-                            value={row.categoryId || ''}
-                            onChange={(e) =>
-                              updatePreviewRow(row.tempId, {
-                                categoryId: e.target.value || undefined,
-                                categoryConfidence: e.target.value ? 'manual' : 'uncategorized',
-                              })
-                            }
-                            className="h-7 w-36 px-2 text-xs"
-                          >
-                            <option value="">
-                              {row.suggestedCategoryId
-                                ? `Review: ${categoryMap.get(row.suggestedCategoryId)?.name || 'Suggested'}`
-                                : 'Uncategorized'}
-                            </option>
-                            {categories.map((c) => (
-                              <option key={c.id} value={c.id}>
-                                {c.name}
-                              </option>
-                            ))}
-                          </SelectNative>
-                        </td>
-                        <td className="whitespace-nowrap px-2.5 py-2 align-top text-[11px]">
-                          {row.validationErrors.length > 0 ? (
-                            <span className="font-medium text-red-600 dark:text-red-400">
-                              {row.validationErrors[0]}
-                            </span>
-                          ) : row.isDuplicate ? (
-                            <span className="font-medium text-amber-600 dark:text-amber-400">
-                              Duplicate (Skipped)
-                            </span>
-                          ) : row.isUncertainOcr ? (
-                            <span
-                              className="font-mono font-medium tabular-nums text-amber-600 dark:text-amber-400"
-                              title="Low OCR confidence — verify date, narration, and amounts before selecting"
+                    displayedPreviewRows.map((row) => {
+                      const nonTx = isNonTransactionRole(row.rowRole);
+                      const rec = row.reconciliation;
+                      const isMismatch = !nonTx && rec?.status === 'mismatch';
+                      return (
+                        <tr
+                          key={row.tempId}
+                          className={
+                            nonTx
+                              ? 'bg-secondary/35 opacity-75'
+                              : row.validationErrors.length > 0
+                                ? 'bg-red-50/40 dark:bg-red-950/20'
+                                : isMismatch
+                                  ? 'bg-amber-50/60 dark:bg-amber-950/25'
+                                  : row.isDuplicate
+                                    ? 'bg-amber-50/35 dark:bg-amber-950/15 opacity-80'
+                                    : 'hover:bg-secondary/30'
+                          }
+                        >
+                          <td className="px-3 py-2 align-top">
+                            <input
+                              type="checkbox"
+                              checked={row.selected}
+                              disabled={nonTx}
+                              onChange={(e) =>
+                                updatePreviewRow(row.tempId, { selected: e.target.checked })
+                              }
+                              className="mt-1 accent-primary disabled:opacity-40"
+                            />
+                          </td>
+                          <td className="px-2.5 py-2 align-top">
+                            <Input
+                              value={row.date}
+                              onChange={(e) => updatePreviewRow(row.tempId, { date: e.target.value })}
+                              className="h-7 w-28 px-2 font-mono text-xs"
+                              placeholder="YYYY-MM-DD"
+                            />
+                            {row.pageNum !== undefined && (
+                              <div className="mt-1 font-mono text-[10px] tabular-nums text-muted-foreground">
+                                Page {row.pageNum}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-2.5 py-2 align-top">
+                            <Input
+                              value={row.beneficiary}
+                              disabled={nonTx}
+                              onChange={(e) =>
+                                updatePreviewRow(row.tempId, { beneficiary: e.target.value })
+                              }
+                              className="h-7 min-w-44 px-2 text-xs font-medium"
+                            />
+                            <div
+                              className="mt-1 max-w-sm truncate font-mono text-[11px] text-muted-foreground"
+                              title={row.originalNarration}
                             >
-                              OCR {row.ocrConfidence ?? 0}% · Review
-                            </span>
-                          ) : row.categoryConfidence === 'high' ? (
-                            <span
-                              className="font-mono tabular-nums text-emerald-600 dark:text-emerald-400"
-                              title={row.matchReason}
-                            >
-                              Valid · Auto {row.confidenceScore ?? 90}%
-                            </span>
-                          ) : row.categoryConfidence === 'review' ? (
-                            <span
-                              className="font-mono tabular-nums text-amber-600 dark:text-amber-400"
-                              title={row.matchReason}
-                            >
-                              Valid · Review {row.confidenceScore ?? 62}%
-                            </span>
-                          ) : (
-                            <span className="text-muted-foreground">
-                              Valid{row.ocrConfidence !== undefined ? ` · OCR ${row.ocrConfidence}%` : ''}
-                            </span>
-                          )}
-                        </td>
-                      </tr>
-                    ))
+                              {row.originalNarration}
+                            </div>
+                            {row.referenceNo && (
+                              <div className="mt-0.5 font-mono text-[10px] text-muted-foreground">
+                                Ref: {row.referenceNo}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-2.5 py-2 align-top">
+                            <Input
+                              type="number"
+                              step="0.01"
+                              disabled={nonTx}
+                              value={row.debit || ''}
+                              onChange={(e) =>
+                                updatePreviewRow(row.tempId, {
+                                  debit: Math.max(0, Number(e.target.value) || 0),
+                                })
+                              }
+                              className="h-7 w-24 px-2 text-right font-mono text-xs tabular-nums"
+                            />
+                          </td>
+                          <td className="px-2.5 py-2 align-top">
+                            <Input
+                              type="number"
+                              step="0.01"
+                              disabled={nonTx}
+                              value={row.credit || ''}
+                              onChange={(e) =>
+                                updatePreviewRow(row.tempId, {
+                                  credit: Math.max(0, Number(e.target.value) || 0),
+                                })
+                              }
+                              className="h-7 w-24 px-2 text-right font-mono text-xs tabular-nums"
+                            />
+                          </td>
+                          <td className="px-2.5 py-2 align-top">
+                            <Input
+                              type="number"
+                              step="0.01"
+                              value={row.balance !== undefined ? row.balance : ''}
+                              onChange={(e) => {
+                                const raw = e.target.value.trim();
+                                updatePreviewRow(row.tempId, {
+                                  balance: raw === '' ? undefined : Number(raw),
+                                });
+                              }}
+                              placeholder="—"
+                              className="h-7 w-24 px-2 text-right font-mono text-xs tabular-nums"
+                            />
+                          </td>
+                          <td className="px-2 py-2 align-top">
+                            <div className="flex items-center justify-center gap-1">
+                              {!nonTx && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleSwapRowDebitCredit(row.tempId)}
+                                  className={`rounded p-1 cursor-pointer ${
+                                    rec?.swapFixesBalance
+                                      ? 'bg-amber-100 text-amber-800 hover:bg-amber-200 dark:bg-amber-900/50 dark:text-amber-300'
+                                      : 'text-muted-foreground hover:bg-secondary hover:text-foreground'
+                                  }`}
+                                  title={
+                                    rec?.swapFixesBalance
+                                      ? 'Swapping Debit & Credit resolves this balance mismatch!'
+                                      : 'Flip Debit / Credit direction'
+                                  }
+                                  aria-label="Swap debit and credit"
+                                >
+                                  <ArrowLeftRight className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleToggleOpeningBalanceRow(row.tempId)}
+                                className={`rounded p-1 cursor-pointer ${
+                                  row.rowRole === 'opening_balance'
+                                    ? 'bg-primary/15 text-primary'
+                                    : 'text-muted-foreground hover:bg-secondary hover:text-foreground'
+                                }`}
+                                title={
+                                  row.rowRole === 'opening_balance'
+                                    ? 'Restore row back to regular transaction'
+                                    : 'Mark row as Opening Balance (excludes from income/expenses & sets reconciliation anchor)'
+                                }
+                                aria-label="Mark as opening balance"
+                              >
+                                <BookmarkCheck className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleToggleExcludeRow(row.tempId)}
+                                className={`rounded p-1 cursor-pointer ${
+                                  row.rowRole === 'excluded_header_footer'
+                                    ? 'bg-secondary text-foreground'
+                                    : 'text-muted-foreground hover:bg-secondary hover:text-red-600'
+                                }`}
+                                title={
+                                  row.rowRole === 'excluded_header_footer'
+                                    ? 'Restore excluded row'
+                                    : 'Exclude as header / footer / summary row'
+                                }
+                                aria-label="Exclude header or footer row"
+                              >
+                                {row.rowRole === 'excluded_header_footer' ? (
+                                  <RotateCcw className="h-3.5 w-3.5" />
+                                ) : (
+                                  <Ban className="h-3.5 w-3.5" />
+                                )}
+                              </button>
+                            </div>
+                          </td>
+                          <td className="px-2.5 py-2 align-top">
+                            {nonTx ? (
+                              <span className="text-[11px] text-muted-foreground">Not imported</span>
+                            ) : (
+                              <SelectNative
+                                value={row.categoryId || ''}
+                                onChange={(e) =>
+                                  updatePreviewRow(row.tempId, {
+                                    categoryId: e.target.value || undefined,
+                                    categoryConfidence: e.target.value ? 'manual' : 'uncategorized',
+                                  })
+                                }
+                                className="h-7 w-36 px-2 text-xs"
+                              >
+                                <option value="">
+                                  {row.suggestedCategoryId
+                                    ? `Review: ${categoryMap.get(row.suggestedCategoryId)?.name || 'Suggested'}`
+                                    : 'Uncategorized'}
+                                </option>
+                                {categories.map((c) => (
+                                  <option key={c.id} value={c.id}>
+                                    {c.name}
+                                  </option>
+                                ))}
+                              </SelectNative>
+                            )}
+                          </td>
+                          <td className="whitespace-nowrap px-2.5 py-2 align-top text-[11px]">
+                            {row.rowRole === 'opening_balance' ? (
+                              <div>
+                                <span className="font-medium text-primary">
+                                  Opening Balance (Anchor)
+                                </span>
+                                <div className="text-[10px] text-muted-foreground">
+                                  Excluded from income/expense
+                                </div>
+                              </div>
+                            ) : row.rowRole === 'closing_balance' ||
+                              row.rowRole === 'carried_forward' ? (
+                              <div>
+                                <span className="font-medium text-muted-foreground">
+                                  {row.rowRole === 'closing_balance'
+                                    ? 'Closing Balance'
+                                    : 'Carried Forward'}
+                                </span>
+                                <div className="text-[10px] text-muted-foreground">
+                                  Excluded from transactions
+                                </div>
+                              </div>
+                            ) : row.rowRole === 'excluded_header_footer' ? (
+                              <span className="text-muted-foreground">Excluded Header/Footer</span>
+                            ) : row.validationErrors.length > 0 ? (
+                              <span className="font-medium text-red-600 dark:text-red-400">
+                                {row.validationErrors[0]}
+                              </span>
+                            ) : row.isDuplicate ? (
+                              <span className="font-medium text-amber-600 dark:text-amber-400">
+                                Duplicate (Skipped)
+                              </span>
+                            ) : isMismatch ? (
+                              <div>
+                                <span
+                                  className="font-mono font-medium tabular-nums text-amber-600 dark:text-amber-400"
+                                  title={`Prev ${formatINR(rec?.previousBalance ?? 0)} + Cr ${formatINR(row.credit)} - Dr ${formatINR(row.debit)} = Exp ${formatINR(rec?.expectedBalance ?? 0)}, but Actual ${formatINR(rec?.actualBalance ?? 0)}`}
+                                >
+                                  Bal Mismatch Δ {formatINR(Math.abs(rec?.delta ?? 0))}
+                                </span>
+                                <div className="font-mono text-[10px] tabular-nums text-muted-foreground">
+                                  Exp {formatINR(rec?.expectedBalance ?? 0)}
+                                  {rec?.swapFixesBalance ? ' · Click ⇄ to fix' : ''}
+                                </div>
+                              </div>
+                            ) : row.needsManualReview || row.isUncertainOcr ? (
+                              <span
+                                className="font-medium text-amber-600 dark:text-amber-400"
+                                title={row.reviewReason}
+                              >
+                                {row.isUncertainOcr
+                                  ? `OCR ${row.ocrConfidence ?? 0}% · Review`
+                                  : 'Manual Review Required'}
+                              </span>
+                            ) : (
+                              <div>
+                                <span className="text-emerald-600 dark:text-emerald-400">
+                                  {rec?.status === 'matched'
+                                    ? 'Reconciled'
+                                    : rec?.status === 'opening_anchor'
+                                      ? 'Valid · Anchor'
+                                      : 'Valid'}
+                                </span>
+                                {row.categoryConfidence === 'high' && (
+                                  <span className="font-mono tabular-nums text-muted-foreground">
+                                    {' '}
+                                    · Auto {row.confidenceScore ?? 90}%
+                                  </span>
+                                )}
+                                {row.categoryConfidence === 'review' && (
+                                  <span className="font-mono tabular-nums text-amber-600 dark:text-amber-400">
+                                    {' '}
+                                    · Cat {row.confidenceScore ?? 62}%
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>

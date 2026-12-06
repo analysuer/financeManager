@@ -277,6 +277,69 @@ export interface TransactionFilterState {
   transactionType: string; // 'all' or TransactionType
 }
 
+export type ParsedRowRole =
+  | 'transaction'
+  | 'opening_balance'
+  | 'closing_balance'
+  | 'carried_forward'
+  | 'excluded_header_footer';
+
+export interface RowReconciliationResult {
+  status: 'matched' | 'mismatch' | 'opening_anchor' | 'unavailable';
+  previousBalance?: number;
+  expectedBalance?: number;
+  actualBalance?: number;
+  delta?: number;
+  swapFixesBalance?: boolean;
+}
+
+export interface PdfColumnPositions {
+  dateX?: number;
+  descX?: number;
+  refX?: number;
+  debitX?: number;
+  creditX?: number;
+  amountX?: number;
+  balanceX?: number;
+}
+
+export interface PdfColumnRange {
+  xMin: number;
+  xMax: number;
+  label?: string;
+}
+
+export interface PdfVisualColumnCluster {
+  index: number;
+  xMin: number;
+  xMax: number;
+  xCenter: number;
+  sampleValues: string[];
+  headerGuess?: string;
+  itemCount: number;
+}
+
+export interface PdfParserConfig {
+  id: string;
+  name: string;
+  bankCode: BankCode;
+  headerMatchKeywords?: string[];
+  columns: {
+    date?: PdfColumnRange;
+    description?: PdfColumnRange;
+    reference?: PdfColumnRange;
+    debit?: PdfColumnRange;
+    credit?: PdfColumnRange;
+    amount?: PdfColumnRange;
+    drCr?: PdfColumnRange;
+    balance?: PdfColumnRange;
+  };
+  invertDebitCredit?: boolean;
+  skipPatterns?: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface ParsedRowPreview {
   tempId: string;
   date: string;
@@ -304,6 +367,13 @@ export interface ParsedRowPreview {
   rawRowText?: string;
   ocrConfidence?: number;
   isUncertainOcr?: boolean;
+  rowRole?: ParsedRowRole;
+  needsManualReview?: boolean;
+  reviewReason?: string;
+  extractionConfidence?: number;
+  parserStrategy?: string;
+  columnPositions?: PdfColumnPositions;
+  reconciliation?: RowReconciliationResult;
 }
 
 export interface UnrecognizedRow {
@@ -318,7 +388,7 @@ export interface BalanceReconciliation {
   openingBalance?: number;
   closingBalance?: number;
   expectedClosingBalance?: number;
-  openingBalanceSource?: 'printed' | 'inferred';
+  openingBalanceSource?: 'printed' | 'inferred' | 'row_marked';
   closingBalanceSource?: 'printed' | 'last_row';
   totalDebits: number;
   totalCredits: number;
@@ -363,6 +433,7 @@ export interface BankLensBackup {
     entityMergeHistory?: EntityMergeRecord[];
     loans?: LoanRecord[];
     loanRepayments?: LoanRepayment[];
+    pdfParserConfigs?: PdfParserConfig[];
     transferSuggestions: TransferSuggestion[];
     importBatches: ImportBatch[];
   };

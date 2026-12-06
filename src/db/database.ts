@@ -11,6 +11,7 @@ import type {
   ImportBatch,
   LoanRecord,
   LoanRepayment,
+  PdfParserConfig,
   Transaction,
   TransferSuggestion,
 } from '../types/finance';
@@ -46,6 +47,7 @@ export class BankLensDB extends Dexie {
   entityMergeHistory!: Table<EntityMergeRecord, string>;
   loans!: Table<LoanRecord, string>;
   loanRepayments!: Table<LoanRepayment, string>;
+  pdfParserConfigs!: Table<PdfParserConfig, string>;
   transferSuggestions!: Table<TransferSuggestion, string>;
   importBatches!: Table<ImportBatch, string>;
   appMeta!: Table<AppMetaRecord, string>;
@@ -87,6 +89,22 @@ export class BankLensDB extends Dexie {
       entityMergeHistory: 'id, targetEntityId, mergedAt, undoneAt',
       loans: 'id, borrowerName, entityId, sourceAccountId, status, dateLent, isDemo',
       loanRepayments: 'id, loanId, transactionId, date, isDemo',
+      transferSuggestions: 'id, debitTxId, creditTxId, status',
+      importBatches: 'id, accountId, importedAt',
+      appMeta: 'key',
+    });
+    this.version(4).stores({
+      accounts: 'id, bankName, bankCode, customName, isDemo',
+      transactions:
+        'id, accountId, bankName, date, categoryId, entityId, isInternalTransfer, dedupeHash, importBatchId, isDemo, categoryConfidence, classification, classificationStatus, loanId',
+      categories: 'id, name, type, isDefault',
+      rules: 'id, matchField, categoryId, enabled, confidence',
+      entities: 'id, name, entityType, groupId, isDemo',
+      contactGroups: 'id, name, isDemo',
+      entityMergeHistory: 'id, targetEntityId, mergedAt, undoneAt',
+      loans: 'id, borrowerName, entityId, sourceAccountId, status, dateLent, isDemo',
+      loanRepayments: 'id, loanId, transactionId, date, isDemo',
+      pdfParserConfigs: 'id, name, bankCode, createdAt',
       transferSuggestions: 'id, debitTxId, creditTxId, status',
       importBatches: 'id, accountId, importedAt',
       appMeta: 'key',
@@ -185,6 +203,7 @@ export async function resetAllData(): Promise<void> {
       db.entityMergeHistory,
       db.loans,
       db.loanRepayments,
+      db.pdfParserConfigs,
       db.transferSuggestions,
       db.importBatches,
       db.appMeta,
@@ -199,6 +218,7 @@ export async function resetAllData(): Promise<void> {
       await db.entityMergeHistory.clear();
       await db.loans.clear();
       await db.loanRepayments.clear();
+      await db.pdfParserConfigs.clear();
       await db.transferSuggestions.clear();
       await db.importBatches.clear();
       await db.categories.bulkPut(DEFAULT_CATEGORIES);
@@ -220,6 +240,7 @@ export async function exportFullBackup(): Promise<BankLensBackup> {
     entityMergeHistory,
     loans,
     loanRepayments,
+    pdfParserConfigs,
     transferSuggestions,
     importBatches,
     mode,
@@ -233,6 +254,7 @@ export async function exportFullBackup(): Promise<BankLensBackup> {
     db.entityMergeHistory.toArray(),
     db.loans.toArray(),
     db.loanRepayments.toArray(),
+    db.pdfParserConfigs.toArray(),
     db.transferSuggestions.toArray(),
     db.importBatches.toArray(),
     getAppMode(),
@@ -240,7 +262,7 @@ export async function exportFullBackup(): Promise<BankLensBackup> {
 
   return {
     app: 'BankLens',
-    version: 3,
+    version: 4,
     exportedAt: new Date().toISOString(),
     mode,
     data: {
@@ -253,6 +275,7 @@ export async function exportFullBackup(): Promise<BankLensBackup> {
       entityMergeHistory,
       loans,
       loanRepayments,
+      pdfParserConfigs,
       transferSuggestions,
       importBatches,
     },
@@ -314,6 +337,10 @@ export async function restoreFullBackup(backup: BankLensBackup): Promise<void> {
   let loanRepayments = safeArray<LoanRepayment>(rawData.loanRepayments, 'loanRepayments').filter(
     (r) => r && typeof r.id === 'string' && typeof r.loanId === 'string'
   );
+  const pdfParserConfigs = safeArray<PdfParserConfig>(
+    rawData.pdfParserConfigs,
+    'pdfParserConfigs'
+  ).filter((c) => c && typeof c.id === 'string' && typeof c.name === 'string' && c.columns);
   let transferSuggestions = safeArray<TransferSuggestion>(
     rawData.transferSuggestions,
     'transferSuggestions'
@@ -355,6 +382,7 @@ export async function restoreFullBackup(backup: BankLensBackup): Promise<void> {
       db.entityMergeHistory,
       db.loans,
       db.loanRepayments,
+      db.pdfParserConfigs,
       db.transferSuggestions,
       db.importBatches,
       db.appMeta,
@@ -369,6 +397,7 @@ export async function restoreFullBackup(backup: BankLensBackup): Promise<void> {
       await db.entityMergeHistory.clear();
       await db.loans.clear();
       await db.loanRepayments.clear();
+      await db.pdfParserConfigs.clear();
       await db.transferSuggestions.clear();
       await db.importBatches.clear();
 
@@ -385,6 +414,7 @@ export async function restoreFullBackup(backup: BankLensBackup): Promise<void> {
       if (entityMergeHistory.length > 0) await db.entityMergeHistory.bulkPut(entityMergeHistory);
       if (loans.length > 0) await db.loans.bulkPut(loans);
       if (loanRepayments.length > 0) await db.loanRepayments.bulkPut(loanRepayments);
+      if (pdfParserConfigs.length > 0) await db.pdfParserConfigs.bulkPut(pdfParserConfigs);
       if (transferSuggestions.length > 0) {
         await db.transferSuggestions.bulkPut(transferSuggestions);
       }
