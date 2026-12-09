@@ -281,7 +281,151 @@ export default function App() {
         )}
 
         <main className="flex-1 px-4 py-6 sm:px-6">
-          <div className="mx-auto max-w-[1440px]">
+          <div className="mx-auto max-w-[1440px] space-y-5">
+            {/* Grouped Section Sub-Navigation: Accounts & Statements */}
+            {(activePage === 'accounts' ||
+              activePage === 'import' ||
+              activePage === 'transfers') && (
+              <div
+                className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-3"
+                role="tablist"
+                aria-label="Accounts and Statements sections"
+              >
+                <div className="inline-flex items-center gap-1 rounded-lg border border-border bg-secondary/40 p-1 text-xs">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activePage === 'accounts'}
+                    onClick={() => setActivePage('accounts')}
+                    className={`rounded-md px-3.5 py-1.5 font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      activePage === 'accounts'
+                        ? 'bg-card text-foreground shadow-xs'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    Bank Accounts ({accounts.length})
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activePage === 'import'}
+                    onClick={() => setActivePage('import')}
+                    className={`rounded-md px-3.5 py-1.5 font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      activePage === 'import'
+                        ? 'bg-card text-foreground shadow-xs'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    Import Statements
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activePage === 'transfers'}
+                    onClick={() => setActivePage('transfers')}
+                    className={`rounded-md px-3.5 py-1.5 font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      activePage === 'transfers'
+                        ? 'bg-card text-foreground shadow-xs'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    Internal Transfers
+                    {sidebarCounts.pendingTransfers > 0 && (
+                      <span className="ml-1.5 font-mono tabular-nums text-amber-600 dark:text-amber-400">
+                        ({sidebarCounts.pendingTransfers})
+                      </span>
+                    )}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Grouped Section Sub-Navigation: Transactions */}
+            {(activePage === 'transactions' || activePage === 'categories') && (
+              <div
+                className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-3"
+                role="tablist"
+                aria-label="Transactions sections"
+              >
+                <div className="inline-flex items-center gap-1 rounded-lg border border-border bg-secondary/40 p-1 text-xs">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activePage === 'transactions'}
+                    onClick={() => setActivePage('transactions')}
+                    className={`rounded-md px-3.5 py-1.5 font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      activePage === 'transactions'
+                        ? 'bg-card text-foreground shadow-xs'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    All Transactions
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activePage === 'categories'}
+                    onClick={() => setActivePage('categories')}
+                    className={`rounded-md px-3.5 py-1.5 font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      activePage === 'categories'
+                        ? 'bg-card text-foreground shadow-xs'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    Categories &amp; Rules
+                    {sidebarCounts.reviewQueue > 0 && (
+                      <span className="ml-1.5 font-mono tabular-nums text-amber-600 dark:text-amber-400">
+                        ({sidebarCounts.reviewQueue})
+                      </span>
+                    )}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Grouped Section Sub-Navigation: Loans & Money Flow */}
+            {(activePage === 'loans' || activePage === 'money_flow') && (
+              <div
+                className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-3"
+                role="tablist"
+                aria-label="Loans and Money Flow sections"
+              >
+                <div className="inline-flex items-center gap-1 rounded-lg border border-border bg-secondary/40 p-1 text-xs">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activePage === 'loans'}
+                    onClick={() => setActivePage('loans')}
+                    className={`rounded-md px-3.5 py-1.5 font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      activePage === 'loans'
+                        ? 'bg-card text-foreground shadow-xs'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    Loans &amp; Receivables
+                    {sidebarCounts.activeLoans > 0 && (
+                      <span className="ml-1.5 font-mono tabular-nums text-primary">
+                        ({sidebarCounts.activeLoans})
+                      </span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activePage === 'money_flow'}
+                    onClick={() => setActivePage('money_flow')}
+                    className={`rounded-md px-3.5 py-1.5 font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      activePage === 'money_flow'
+                        ? 'bg-card text-foreground shadow-xs'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    Money Flow &amp; Fund Utilization
+                  </button>
+                </div>
+              </div>
+            )}
+
             {activePage === 'dashboard' && (
               <DashboardPage
                 accounts={accounts}

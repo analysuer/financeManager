@@ -16,18 +16,18 @@ interface HeaderProps {
   onOpenMobileMenu: () => void;
 }
 
-const PAGE_TITLES: Record<NavPage, string> = {
-  dashboard: 'Dashboard',
-  transactions: 'All Transactions',
-  loans: 'Loans & Receivables',
-  import: 'Import Statements',
-  accounts: 'Bank Accounts',
-  categories: 'Categories & Rules',
-  people: 'People & Merchants',
-  transfers: 'Internal Transfers',
-  money_flow: 'Money Flow & Fund Utilization',
-  analytics: 'Analytics',
-  settings: 'Backup & Settings',
+const SECTION_BREADCRUMBS: Record<NavPage, { section: string; sub?: string }> = {
+  dashboard: { section: 'Overview' },
+  accounts: { section: 'Accounts & Statements', sub: 'Bank Accounts' },
+  import: { section: 'Accounts & Statements', sub: 'Import Statements' },
+  transfers: { section: 'Accounts & Statements', sub: 'Internal Transfers' },
+  transactions: { section: 'Transactions' },
+  categories: { section: 'Transactions', sub: 'Categories & Rules' },
+  people: { section: 'People & Merchants' },
+  loans: { section: 'Loans & Money Flow', sub: 'Loans & Receivables' },
+  money_flow: { section: 'Loans & Money Flow', sub: 'Money Flow' },
+  analytics: { section: 'Analytics' },
+  settings: { section: 'Settings & Backup' },
 };
 
 export function Header({
@@ -40,9 +40,11 @@ export function Header({
   onToggleTheme,
   onOpenMobileMenu,
 }: HeaderProps) {
+  const crumb = SECTION_BREADCRUMBS[activePage];
+
   return (
     <header className="sticky top-0 z-30 flex h-15 items-center justify-between gap-4 border-b border-border bg-card/95 px-4 backdrop-blur-xs sm:px-6">
-      {/* Left Zone: Breadcrumb / Title */}
+      {/* Left Zone: Clean Section Breadcrumb */}
       <div className="flex min-w-0 items-center gap-3">
         <button
           type="button"
@@ -53,15 +55,21 @@ export function Header({
           <Menu className="h-5 w-5" />
         </button>
         <div className="flex min-w-0 items-center gap-2 text-sm">
-          <span className="hidden text-muted-foreground sm:inline">BankLens</span>
-          <span className="hidden text-muted-foreground/50 sm:inline">/</span>
           <h1 className="truncate font-display text-base font-semibold tracking-tight text-foreground">
-            {PAGE_TITLES[activePage]}
+            {crumb.section}
           </h1>
+          {crumb.sub && (
+            <>
+              <span className="hidden text-muted-foreground/50 sm:inline">/</span>
+              <span className="hidden truncate text-sm text-muted-foreground sm:inline">
+                {crumb.sub}
+              </span>
+            </>
+          )}
         </div>
       </div>
 
-      {/* Right Zone: Account Scope + Theme + Primary Action */}
+      {/* Right Zone: Account Scope + Theme + Primary Import Action */}
       <div className="flex shrink-0 items-center gap-2.5">
         <div className="hidden sm:block">
           <SelectNative
@@ -70,7 +78,7 @@ export function Header({
             onChange={(e) => onSelectAccount(e.target.value)}
             className="h-9 w-52 text-xs font-medium"
           >
-            <option value="all">All Bank Accounts ({accounts.length})</option>
+            <option value="all">All Accounts ({accounts.length})</option>
             {accounts.map((acc) => (
               <option key={acc.id} value={acc.id}>
                 {acc.customName} ({acc.accountNumberMasked})
@@ -92,9 +100,9 @@ export function Header({
         </Button>
 
         {activePage !== 'import' && (
-          <Button size="sm" onClick={onOpenImport} className="h-9 px-3.5">
+          <Button size="sm" onClick={onOpenImport} className="h-9 px-3.5 whitespace-nowrap">
             <FileUp className="h-4 w-4" />
-            <span className="hidden sm:inline">Import Statement</span>
+            <span className="hidden sm:inline">Import Statements</span>
             <span className="sm:hidden">Import</span>
           </Button>
         )}

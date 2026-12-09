@@ -1179,64 +1179,7 @@ export function ImportPage({
   };
 
   return (
-    <div className="space-y-6">
-      {/* Import Mode Switcher: Bulk Multi-Bank vs Single Statement & PDF Debugger */}
-      <div className="flex flex-col gap-3 border-b border-border pb-4 sm:flex-row sm:items-center sm:justify-between">
-        <div className="inline-flex w-fit rounded-md border border-border bg-secondary/40 p-1 text-xs">
-          <button
-            type="button"
-            onClick={() => setImportMode('bulk')}
-            className={`rounded px-3.5 py-1.5 font-medium transition-colors cursor-pointer ${
-              importMode === 'bulk'
-                ? 'bg-background text-foreground shadow-xs'
-                : 'text-muted-foreground hover:text-foreground'
-            }`}
-          >
-            Bulk Multi-Bank Import
-          </button>
-          <button
-            type="button"
-            onClick={() => setImportMode('single')}
-            className={`rounded px-3.5 py-1.5 font-medium transition-colors cursor-pointer ${
-              importMode === 'single'
-                ? 'bg-background text-foreground shadow-xs'
-                : 'text-muted-foreground hover:text-foreground'
-            }`}
-          >
-            Single Statement &amp; PDF Debugger
-          </button>
-        </div>
-
-        {importMode === 'single' ? (
-          <div className="flex flex-wrap items-center gap-3 text-xs">
-            {[
-              { id: 'upload', num: '1', label: 'Upload & Account' },
-              { id: 'map', num: '2', label: 'Map / Extract' },
-              { id: 'preview', num: '3', label: 'Validate & Edit' },
-              { id: 'done', num: '4', label: 'Imported' },
-            ].map((s, idx) => {
-              const active = step === s.id;
-              return (
-                <React.Fragment key={s.id}>
-                  {idx > 0 && <span className="text-muted-foreground/40">/</span>}
-                  <span
-                    className={
-                      active ? 'font-semibold text-primary' : 'font-medium text-muted-foreground'
-                    }
-                  >
-                    {s.num}. {s.label}
-                  </span>
-                </React.Fragment>
-              );
-            })}
-          </div>
-        ) : (
-          <p className="text-xs text-muted-foreground">
-            Upload unlimited PDF, Excel &amp; CSV statements across banks with independent detection &amp; 3-level dedupe
-          </p>
-        )}
-      </div>
-
+    <div className="space-y-5">
       {importMode === 'bulk' ? (
         <BulkStatementImporter
           accounts={accounts}
@@ -1246,6 +1189,7 @@ export function ImportPage({
           isDemoMode={isDemoMode}
           initialFiles={pendingBulkFiles}
           onConsumedInitialFiles={() => setPendingBulkFiles([])}
+          onOpenAdvancedDiagnostics={() => setImportMode('single')}
           onOpenInSingleDebugger={(pdfFile) => {
             setImportMode('single');
             void handleFileSelected(pdfFile);
@@ -1254,6 +1198,45 @@ export function ImportPage({
         />
       ) : (
         <>
+          {/* Advanced Diagnostics Section Header */}
+          <div className="flex flex-col gap-3 rounded-lg border border-border bg-card px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 px-2.5 text-xs"
+                onClick={() => setImportMode('bulk')}
+              >
+                ← Back to Guided Import
+              </Button>
+              <span className="font-semibold text-foreground">
+                Advanced PDF Diagnostics &amp; Manual Column Mapping
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              {[
+                { id: 'upload', num: '1', label: 'File & Account' },
+                { id: 'map', num: '2', label: 'Map / Extract' },
+                { id: 'preview', num: '3', label: 'Inspect & Fix' },
+                { id: 'done', num: '4', label: 'Imported' },
+              ].map((s, idx) => {
+                const active = step === s.id;
+                return (
+                  <React.Fragment key={s.id}>
+                    {idx > 0 && <span className="text-muted-foreground/40">/</span>}
+                    <span
+                      className={
+                        active ? 'font-semibold text-primary' : 'font-medium text-muted-foreground'
+                      }
+                    >
+                      {s.num}. {s.label}
+                    </span>
+                  </React.Fragment>
+                );
+              })}
+            </div>
+          </div>
 
       {/* Demo Data Separation Notice */}
       {isDemoMode && step !== 'done' && (

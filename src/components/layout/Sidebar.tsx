@@ -1,18 +1,14 @@
 import React from 'react';
 import {
-  ArrowLeftRight,
   BarChart3,
   Building2,
-  Database,
-  FileUp,
   GitBranch,
-  HandCoins,
   LayoutDashboard,
   ListOrdered,
-  Tags,
+  Settings,
+  ShieldCheck,
   Users,
   X,
-  ShieldCheck,
 } from 'lucide-react';
 import type { NavPage } from '../../types/finance';
 import { cn } from '../../lib/utils';
@@ -32,23 +28,50 @@ interface SidebarProps {
   onCloseMobile: () => void;
 }
 
-const NAV_ITEMS: Array<{
+interface PrimaryNavSection {
   id: NavPage;
   label: string;
   icon: React.ComponentType<{ className?: string }>;
-  group: 'overview' | 'manage' | 'insights';
-}> = [
-  { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, group: 'overview' },
-  { id: 'transactions', label: 'All Transactions', icon: ListOrdered, group: 'overview' },
-  { id: 'import', label: 'Import Statements', icon: FileUp, group: 'overview' },
-  { id: 'loans', label: 'Loans & Receivables', icon: HandCoins, group: 'manage' },
-  { id: 'accounts', label: 'Bank Accounts', icon: Building2, group: 'manage' },
-  { id: 'categories', label: 'Categories & Rules', icon: Tags, group: 'manage' },
-  { id: 'people', label: 'People & Merchants', icon: Users, group: 'manage' },
-  { id: 'transfers', label: 'Internal Transfers', icon: ArrowLeftRight, group: 'manage' },
-  { id: 'money_flow', label: 'Money Flow', icon: GitBranch, group: 'insights' },
-  { id: 'analytics', label: 'Analytics', icon: BarChart3, group: 'insights' },
-  { id: 'settings', label: 'Backup & Settings', icon: Database, group: 'insights' },
+  matches: NavPage[];
+}
+
+const PRIMARY_SECTIONS: PrimaryNavSection[] = [
+  {
+    id: 'dashboard',
+    label: 'Overview',
+    icon: LayoutDashboard,
+    matches: ['dashboard'],
+  },
+  {
+    id: 'accounts',
+    label: 'Accounts & Statements',
+    icon: Building2,
+    matches: ['accounts', 'import', 'transfers'],
+  },
+  {
+    id: 'transactions',
+    label: 'Transactions',
+    icon: ListOrdered,
+    matches: ['transactions', 'categories'],
+  },
+  {
+    id: 'people',
+    label: 'People & Merchants',
+    icon: Users,
+    matches: ['people'],
+  },
+  {
+    id: 'loans',
+    label: 'Loans & Money Flow',
+    icon: GitBranch,
+    matches: ['loans', 'money_flow'],
+  },
+  {
+    id: 'analytics',
+    label: 'Analytics',
+    icon: BarChart3,
+    matches: ['analytics'],
+  },
 ];
 
 export function Sidebar({
@@ -58,66 +81,21 @@ export function Sidebar({
   mobileOpen,
   onCloseMobile,
 }: SidebarProps) {
-  const getCountForItem = (id: NavPage): number | undefined => {
-    if (id === 'transactions') {
-      const pending = (counts.classificationReview || 0) || counts.uncategorized;
+  const getCountForSection = (sectionId: NavPage): number | undefined => {
+    if (sectionId === 'accounts' && counts.pendingTransfers > 0) {
+      return counts.pendingTransfers;
+    }
+    if (sectionId === 'transactions') {
+      const pending = (counts.classificationReview || 0) || counts.reviewQueue || counts.uncategorized;
       return pending > 0 ? pending : undefined;
     }
-    if (id === 'loans' && counts.activeLoans && counts.activeLoans > 0) return counts.activeLoans;
-    if (id === 'categories' && counts.reviewQueue > 0) return counts.reviewQueue;
-    if (id === 'transfers' && counts.pendingTransfers > 0) return counts.pendingTransfers;
+    if (sectionId === 'loans' && counts.activeLoans && counts.activeLoans > 0) {
+      return counts.activeLoans;
+    }
     return undefined;
   };
 
-  const renderGroup = (title: string, group: 'overview' | 'manage' | 'insights') => {
-    const items = NAV_ITEMS.filter((i) => i.group === group);
-    return (
-      <div className="space-y-1">
-        <div className="px-3 pb-1 text-xs font-medium text-muted-foreground">{title}</div>
-        {items.map((item) => {
-          const Icon = item.icon;
-          const active = activePage === item.id;
-          const count = getCountForItem(item.id);
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => {
-                onNavigate(item.id);
-                onCloseMobile();
-              }}
-              className={cn(
-                'flex w-full items-center justify-between rounded-md px-3 py-2 text-sm font-medium transition-colors duration-150 cursor-pointer whitespace-nowrap',
-                active
-                  ? 'bg-accent text-accent-foreground'
-                  : 'text-muted-foreground hover:bg-secondary hover:text-foreground'
-              )}
-            >
-              <span className="flex items-center gap-2.5 truncate">
-                <Icon
-                  className={cn(
-                    'h-4 w-4 shrink-0',
-                    active ? 'text-primary' : 'text-muted-foreground'
-                  )}
-                />
-                <span className="truncate">{item.label}</span>
-              </span>
-              {count !== undefined && (
-                <span
-                  className={cn(
-                    'font-mono text-xs tabular-nums',
-                    active ? 'text-accent-foreground font-semibold' : 'text-muted-foreground'
-                  )}
-                >
-                  {count}
-                </span>
-              )}
-            </button>
-          );
-        })}
-      </div>
-    );
-  };
+  const settingsActive = activePage === 'settings';
 
   const sidebarContent = (
     <div className="flex h-full flex-col border-r border-border bg-card">
@@ -165,21 +143,79 @@ export function Sidebar({
         </button>
       </div>
 
-      {/* Navigation Groups */}
-      <nav className="flex-1 space-y-6 overflow-y-auto px-3 py-5" aria-label="Primary Navigation">
-        {renderGroup('Workspace', 'overview')}
-        {renderGroup('Organization', 'manage')}
-        {renderGroup('Intelligence & Data', 'insights')}
+      {/* Six Primary Navigation Sections */}
+      <nav className="flex-1 space-y-1 overflow-y-auto px-3 py-5" aria-label="Primary Navigation">
+        {PRIMARY_SECTIONS.map((section) => {
+          const Icon = section.icon;
+          const active = section.matches.includes(activePage);
+          const count = getCountForSection(section.id);
+
+          return (
+            <button
+              key={section.id}
+              type="button"
+              onClick={() => {
+                onNavigate(section.id);
+                onCloseMobile();
+              }}
+              className={cn(
+                'flex w-full items-center justify-between rounded-md px-3 py-2.5 text-sm font-medium transition-colors duration-150 cursor-pointer whitespace-nowrap',
+                active
+                  ? 'bg-accent text-accent-foreground'
+                  : 'text-muted-foreground hover:bg-secondary/70 hover:text-foreground'
+              )}
+            >
+              <span className="flex items-center gap-2.5 truncate">
+                <Icon
+                  className={cn(
+                    'h-4 w-4 shrink-0',
+                    active ? 'text-primary' : 'text-muted-foreground'
+                  )}
+                />
+                <span className="truncate">{section.label}</span>
+              </span>
+              {count !== undefined && (
+                <span
+                  className={cn(
+                    'font-mono text-xs tabular-nums',
+                    active ? 'font-semibold text-accent-foreground' : 'text-muted-foreground'
+                  )}
+                >
+                  {count}
+                </span>
+              )}
+            </button>
+          );
+        })}
       </nav>
 
-      {/* Quiet Local-First Footer */}
-      <div className="border-t border-border p-4">
-        <div className="flex items-start gap-2.5 text-xs text-muted-foreground">
-          <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
-          <div className="leading-relaxed">
-            <div className="font-medium text-foreground">Offline Local Storage</div>
-            <div>Data stays in browser IndexedDB. Zero cloud uploads.</div>
-          </div>
+      {/* Separate Settings & Backup Entry + Quiet Local Privacy Note */}
+      <div className="space-y-3 border-t border-border p-3">
+        <button
+          type="button"
+          onClick={() => {
+            onNavigate('settings');
+            onCloseMobile();
+          }}
+          className={cn(
+            'flex w-full items-center gap-2.5 rounded-md px-3 py-2 text-sm font-medium transition-colors duration-150 cursor-pointer whitespace-nowrap',
+            settingsActive
+              ? 'bg-accent text-accent-foreground'
+              : 'text-muted-foreground hover:bg-secondary/70 hover:text-foreground'
+          )}
+        >
+          <Settings
+            className={cn(
+              'h-4 w-4 shrink-0',
+              settingsActive ? 'text-primary' : 'text-muted-foreground'
+            )}
+          />
+          <span className="truncate">Settings &amp; Backup</span>
+        </button>
+
+        <div className="flex items-center gap-2 px-3 pb-1 text-[11px] text-muted-foreground">
+          <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-primary" />
+          <span>Offline local IndexedDB storage</span>
         </div>
       </div>
     </div>
