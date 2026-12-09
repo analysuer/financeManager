@@ -82,7 +82,7 @@ export function SettingsBackupPage({
   const handleExportBackup = async () => {
     try {
       await exportFullBackupJson();
-      toast.success('Full BankLens JSON backup downloaded.');
+      toast.success('Full finTrack JSON backup downloaded.');
     } catch {
       toast.error('Failed to export backup.');
     }
@@ -199,7 +199,7 @@ export function SettingsBackupPage({
           <CardHeader>
             <CardTitle>Full Application Backup &amp; Restore</CardTitle>
             <CardDescription>
-              Export or restore your entire BankLens workspace (accounts, transactions, classifications, loans, repayments, rules, categories, beneficiary aliases, family groups, and merge history) as a portable JSON file.
+              Export or restore your entire finTrack workspace (accounts, transactions, classifications, loans, repayments, rules, categories, beneficiary aliases, family groups, and merge history) as a portable JSON file.
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-wrap items-center gap-3">
@@ -377,7 +377,7 @@ export function SettingsBackupPage({
       <Dialog open={confirmWipeOpen} onOpenChange={setConfirmWipeOpen}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Erase all BankLens data on this device?</DialogTitle>
+            <DialogTitle>Erase all finTrack data on this device?</DialogTitle>
             <DialogDescription>
               This permanently clears all accounts, transactions, rules, people aliases, and transfer records from your browser&apos;s IndexedDB. Default categories will remain available.
             </DialogDescription>

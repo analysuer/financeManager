@@ -32,15 +32,18 @@ const BLUEPRINTS: Record<FinancialClassification, ClassificationCategoryBlueprin
     categoryOptional: false,
     helperText: 'Optional — choose a spending category to track where your money goes.',
     suggestions: [
+      { label: 'Water', matchNames: ['water'], matchIds: ['cat_water'], color: '#0284c7', categoryType: 'expense' },
+      { label: 'Breakfast', matchNames: ['breakfast'], matchIds: ['cat_breakfast'], color: '#f59e0b', categoryType: 'expense' },
       { label: 'Food', matchNames: ['food', 'dining', 'groceries'], matchIds: ['cat_food'], color: '#ea580c', categoryType: 'expense' },
-      { label: 'Shopping', matchNames: ['shopping'], matchIds: ['cat_shopping'], color: '#7c3aed', categoryType: 'expense' },
-      { label: 'Travel', matchNames: ['travel', 'transport'], matchIds: ['cat_travel'], color: '#0284c7', categoryType: 'expense' },
-      { label: 'Bills', matchNames: ['bills', 'utilities'], matchIds: ['cat_bills'], color: '#0d9488', categoryType: 'expense' },
-      { label: 'Rent', matchNames: ['rent'], matchIds: ['cat_rent'], color: '#b45309', categoryType: 'expense' },
-      { label: 'Fuel', matchNames: ['fuel'], matchIds: ['cat_fuel'], color: '#ca8a04', categoryType: 'expense' },
-      { label: 'Healthcare', matchNames: ['healthcare', 'medical'], matchIds: ['cat_healthcare'], color: '#e11d48', categoryType: 'expense' },
-      { label: 'Education', matchNames: ['education'], matchIds: ['cat_education'], color: '#4f46e5', categoryType: 'expense' },
+      { label: 'Clothes', matchNames: ['clothes', 'apparel'], matchIds: ['cat_clothes'], color: '#8b5cf6', categoryType: 'expense' },
+      { label: 'Rent + Electricity', matchNames: ['rent + electricity', 'rent', 'electricity'], matchIds: ['cat_rent_electricity', 'cat_rent'], color: '#b45309', categoryType: 'expense' },
       { label: 'Entertainment', matchNames: ['entertainment'], matchIds: ['cat_entertainment'], color: '#9333ea', categoryType: 'expense' },
+      { label: 'Bike Service', matchNames: ['bike service', 'vehicle service'], matchIds: ['cat_bike_service'], color: '#475569', categoryType: 'expense' },
+      { label: 'Fuel', matchNames: ['fuel'], matchIds: ['cat_fuel'], color: '#ca8a04', categoryType: 'expense' },
+      { label: 'Miscellaneous', matchNames: ['miscellaneous', 'others'], matchIds: ['cat_miscellaneous', 'cat_others'], color: '#64748b', categoryType: 'expense' },
+      { label: 'Shopping', matchNames: ['shopping'], matchIds: ['cat_shopping'], color: '#7c3aed', categoryType: 'expense' },
+      { label: 'Travel', matchNames: ['travel', 'transport'], matchIds: ['cat_travel'], color: '#0369a1', categoryType: 'expense' },
+      { label: 'Bills', matchNames: ['bills', 'utilities'], matchIds: ['cat_bills'], color: '#0d9488', categoryType: 'expense' },
     ],
   },
   actual_income: {
@@ -56,18 +59,19 @@ const BLUEPRINTS: Record<FinancialClassification, ClassificationCategoryBlueprin
   },
   money_lent: {
     categoryOptional: true,
-    helperText: 'Optional — you can leave category blank or label the type of loan given.',
+    helperText: 'Optional — tracked as a receivable asset (not a personal expense).',
     suggestions: [
-      { label: 'Personal Loan', matchNames: ['personal loan'], color: '#2563eb', categoryType: 'both' },
+      { label: 'Lending', matchNames: ['lending'], matchIds: ['cat_lending'], color: '#2563eb', categoryType: 'both' },
+      { label: 'Personal Loan', matchNames: ['personal loan'], matchIds: ['cat_personal_loan'], color: '#1d4ed8', categoryType: 'both' },
       { label: 'Family Loan', matchNames: ['family loan'], color: '#0891b2', categoryType: 'both' },
       { label: 'Friend Loan', matchNames: ['friend loan'], color: '#4f46e5', categoryType: 'both' },
-      { label: 'Business Advance', matchNames: ['business advance'], color: '#0284c7', categoryType: 'both' },
     ],
   },
   loan_principal_recovered: {
     categoryOptional: true,
     helperText: 'Optional — excluded from income automatically; add a category only if you want sub-grouping.',
     suggestions: [
+      { label: 'Lending', matchNames: ['lending'], matchIds: ['cat_lending'], color: '#2563eb', categoryType: 'both' },
       { label: 'Loan Recovery', matchNames: ['loan recovery', 'loan principal recovery'], color: '#0284c7', categoryType: 'both' },
       { label: 'Family Loan Recovery', matchNames: ['family loan recovery'], color: '#0891b2', categoryType: 'both' },
       { label: 'Friend Loan Recovery', matchNames: ['friend loan recovery'], color: '#4f46e5', categoryType: 'both' },
@@ -75,7 +79,7 @@ const BLUEPRINTS: Record<FinancialClassification, ClassificationCategoryBlueprin
   },
   loan_interest_received: {
     categoryOptional: true,
-    helperText: 'Optional — automatically counted as Actual Income.',
+    helperText: 'Optional — tracked separately from principal recovery and counted as interest income.',
     suggestions: [
       { label: 'Loan Interest', matchNames: ['loan interest'], color: '#16a34a', categoryType: 'income' },
       { label: 'Interest', matchNames: ['interest'], color: '#059669', categoryType: 'income' },
@@ -89,6 +93,13 @@ const BLUEPRINTS: Record<FinancialClassification, ClassificationCategoryBlueprin
       { label: 'Savings Sweep', matchNames: ['savings sweep'], color: '#64748b', categoryType: 'transfer' },
     ],
   },
+  cash_withdrawal: {
+    categoryOptional: true,
+    helperText: 'Optional — ATM / cash withdrawals are cash movements, not personal expenses.',
+    suggestions: [
+      { label: 'Miscellaneous', matchNames: ['miscellaneous', 'others'], matchIds: ['cat_miscellaneous', 'cat_others'], color: '#64748b', categoryType: 'both' },
+    ],
+  },
   capital_introduced: {
     categoryOptional: true,
     helperText: 'Optional — tracked as owner capital, excluded from income.',
@@ -97,21 +108,53 @@ const BLUEPRINTS: Record<FinancialClassification, ClassificationCategoryBlueprin
       { label: 'Existing Savings', matchNames: ['existing savings'], color: '#0d9488', categoryType: 'both' },
     ],
   },
+  family_contribution: {
+    categoryOptional: true,
+    helperText: 'Optional — tracked separately from salary/business income.',
+    suggestions: [
+      { label: 'Family', matchNames: ['family', 'family contribution'], matchIds: ['cat_family'], color: '#0891b2', categoryType: 'both' },
+      { label: 'Household Support', matchNames: ['household support'], color: '#0e7490', categoryType: 'both' },
+    ],
+  },
+  credit_card_bill_payment: {
+    categoryOptional: true,
+    helperText: 'Optional — counted ONCE as a personal expense (underlying Credit Card EMIs are excluded from double-counting).',
+    suggestions: [
+      { label: 'Credit Card Bills', matchNames: ['credit card bills', 'credit card bill'], matchIds: ['cat_credit_card_bills'], color: '#e11d48', categoryType: 'expense' },
+    ],
+  },
+  credit_card_emi: {
+    categoryOptional: true,
+    helperText: 'Optional — tracked separately so it is NOT double-counted when Credit Card Bill Payment is counted.',
+    suggestions: [
+      { label: 'Credit Card EMI', matchNames: ['credit card emi'], matchIds: ['cat_credit_card_emi'], color: '#be123c', categoryType: 'both' },
+      { label: 'EMI', matchNames: ['emi'], matchIds: ['cat_emi'], color: '#dc2626', categoryType: 'both' },
+    ],
+  },
   money_borrowed: {
     categoryOptional: true,
-    helperText: 'Optional — tracked as a liability, excluded from income.',
+    helperText: 'Optional — tracked as a borrowing/liability, never as income.',
     suggestions: [
-      { label: 'Personal Borrowing', matchNames: ['personal borrowing'], color: '#d97706', categoryType: 'both' },
+      { label: 'Borrowing', matchNames: ['borrowing'], matchIds: ['cat_borrowing'], color: '#d97706', categoryType: 'both' },
+      { label: 'Personal Loan', matchNames: ['personal loan'], matchIds: ['cat_personal_loan'], color: '#dc2626', categoryType: 'both' },
       { label: 'Family Borrowing', matchNames: ['family borrowing'], color: '#b45309', categoryType: 'both' },
-      { label: 'Bank Loan', matchNames: ['bank loan'], color: '#dc2626', categoryType: 'both' },
+    ],
+  },
+  personal_loan_emi: {
+    categoryOptional: true,
+    helperText: 'Optional — tracked separately from ordinary personal expenses and linked to loan liabilities.',
+    suggestions: [
+      { label: 'EMI', matchNames: ['emi'], matchIds: ['cat_emi'], color: '#dc2626', categoryType: 'both' },
+      { label: 'Personal Loan', matchNames: ['personal loan'], matchIds: ['cat_personal_loan'], color: '#b91c1c', categoryType: 'both' },
     ],
   },
   loan_principal_repaid: {
     categoryOptional: true,
-    helperText: 'Optional — reduces your liability, excluded from expenses.',
+    helperText: 'Optional — reduces your liability, excluded from ordinary expenses.',
     suggestions: [
+      { label: 'Borrowing', matchNames: ['borrowing'], matchIds: ['cat_borrowing'], color: '#d97706', categoryType: 'both' },
       { label: 'Loan Repayment', matchNames: ['loan repayment'], color: '#dc2626', categoryType: 'both' },
-      { label: 'EMI', matchNames: ['emi'], matchIds: ['cat_emi'], color: '#b91c1c', categoryType: 'expense' },
+      { label: 'EMI', matchNames: ['emi'], matchIds: ['cat_emi'], color: '#b91c1c', categoryType: 'both' },
     ],
   },
   investment: {
@@ -144,7 +187,7 @@ const BLUEPRINTS: Record<FinancialClassification, ClassificationCategoryBlueprin
     categoryOptional: true,
     helperText: 'Optional — confirm Financial Treatment first to see tailored category suggestions.',
     suggestions: [
-      { label: 'Others', matchNames: ['others', 'miscellaneous'], matchIds: ['cat_others'], color: '#94a3b8', categoryType: 'both' },
+      { label: 'Miscellaneous', matchNames: ['miscellaneous', 'others'], matchIds: ['cat_miscellaneous', 'cat_others'], color: '#94a3b8', categoryType: 'both' },
       { label: 'Personal', matchNames: ['personal'], matchIds: ['cat_personal'], color: '#db2777', categoryType: 'both' },
       { label: 'Family', matchNames: ['family'], matchIds: ['cat_family'], color: '#0891b2', categoryType: 'both' },
     ],
@@ -243,7 +286,7 @@ export function partitionCategoriesForClassification(
 }
 
 export function inferCategoryTypeForClassification(cls: FinancialClassification): Category['type'] {
-  if (cls === 'actual_expense' || cls === 'bank_charges') return 'expense';
+  if (cls === 'actual_expense' || cls === 'bank_charges' || cls === 'credit_card_bill_payment') return 'expense';
   if (cls === 'actual_income' || cls === 'loan_interest_received') return 'income';
   if (cls === 'internal_transfer') return 'transfer';
   return 'both';

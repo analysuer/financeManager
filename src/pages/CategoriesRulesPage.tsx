@@ -385,7 +385,7 @@ export function CategoriesRulesPage({
               <div>
                 <CardTitle>Uncertain Matches Review Queue</CardTitle>
                 <CardDescription>
-                  Medium-confidence rule matches (50%–84%) and similar person names require manual approval so BankLens never wrongly assumes two similar names represent the same person.
+                  Medium-confidence rule matches (50%–84%) and similar person names require manual approval so finTrack never wrongly assumes two similar names represent the same person.
                 </CardDescription>
               </div>
               {reviewQueue.length > 0 && (

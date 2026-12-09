@@ -3,6 +3,7 @@ import type {
   AmountRangeValidationIssue,
   AmountRangeValidationResult,
   AmountSegmentationConfig,
+  Category,
   SupportedCurrencyCode,
   Transaction,
 } from '../../types/finance';
@@ -490,10 +491,33 @@ export interface MonthlyAmountSegmentationRow {
   byRange: Record<string, MonthlyRangeCellStats>;
 }
 
+export interface CategoryRangeCellStats {
+  rangeId: string;
+  rangeName: string;
+  color: string;
+  totalCount: number;
+  totalAmount: number;
+  debitCount: number;
+  debitTotal: number;
+  creditCount: number;
+  creditTotal: number;
+}
+
+export interface CategoryAmountSegmentationRow {
+  categoryId: string;
+  categoryName: string;
+  color: string;
+  totalCount: number;
+  totalDebit: number;
+  totalCredit: number;
+  byRange: Record<string, CategoryRangeCellStats>;
+}
+
 export interface AmountSegmentationAnalytics {
   buckets: AmountRangeBucketStats[];
   bankBreakdown: BankAmountSegmentationRow[];
   monthlyBreakdown: MonthlyAmountSegmentationRow[];
+  categoryBreakdown: CategoryAmountSegmentationRow[];
   totalTransactions: number;
   totalDebitCount: number;
   totalDebitAmount: number;
@@ -505,6 +529,7 @@ export interface AmountSegmentationAnalytics {
 export interface AmountAnalyticsOptions {
   includeInternalTransfers?: boolean;
   currencyCode?: SupportedCurrencyCode;
+  categories?: Category[];
 }
 
 export function computeAmountSegmentationAnalytics(
@@ -512,8 +537,9 @@ export function computeAmountSegmentationAnalytics(
   ranges: AmountRangeDefinition[],
   options: AmountAnalyticsOptions = {}
 ): AmountSegmentationAnalytics {
-  const { includeInternalTransfers = false, currencyCode = 'INR' } = options;
+  const { includeInternalTransfers = false, currencyCode = 'INR', categories = [] } = options;
   const sortedRanges = sortAmountRanges(ranges);
+  const categoryLookup = new Map(categories.map((c) => [c.id, c]));
 
   const filteredTxs = includeInternalTransfers
     ? transactions
@@ -569,6 +595,7 @@ export function computeAmountSegmentationAnalytics(
 
   const bankMap = new Map<string, BankAmountSegmentationRow>();
   const monthMap = new Map<string, MonthlyAmountSegmentationRow>();
+  const categoryMap = new Map<string, CategoryAmountSegmentationRow>();
 
   let totalDebitCount = 0;
   let totalDebitAmount = 0;
@@ -684,6 +711,52 @@ export function computeAmountSegmentationAnalytics(
         monthCell.creditTotal += creditAmt;
       }
     }
+
+    // Category-wise accumulation (strictly independent of financial classification)
+    const catKey = tx.categoryId || 'uncategorized';
+    const catMeta = categoryLookup.get(catKey);
+    let catRow = categoryMap.get(catKey);
+    if (!catRow) {
+      catRow = {
+        categoryId: catKey,
+        categoryName: catMeta?.name || (catKey === 'uncategorized' ? 'Uncategorized' : catKey),
+        color: catMeta?.color || '#64748b',
+        totalCount: 0,
+        totalDebit: 0,
+        totalCredit: 0,
+        byRange: {},
+      };
+      categoryMap.set(catKey, catRow);
+    }
+    catRow.totalCount += 1;
+    catRow.totalDebit += debitAmt;
+    catRow.totalCredit += creditAmt;
+
+    let catCell = catRow.byRange[bucket.rangeId];
+    if (!catCell) {
+      catCell = {
+        rangeId: bucket.rangeId,
+        rangeName: bucket.rangeName,
+        color: bucket.color,
+        totalCount: 0,
+        totalAmount: 0,
+        debitCount: 0,
+        debitTotal: 0,
+        creditCount: 0,
+        creditTotal: 0,
+      };
+      catRow.byRange[bucket.rangeId] = catCell;
+    }
+    catCell.totalCount += 1;
+    catCell.totalAmount += absAmount;
+    if (debitAmt > 0) {
+      catCell.debitCount += 1;
+      catCell.debitTotal += debitAmt;
+    }
+    if (creditAmt > 0) {
+      catCell.creditCount += 1;
+      catCell.creditTotal += creditAmt;
+    }
   }
 
   const allBuckets: AmountRangeBucketStats[] = Array.from(bucketMap.values());
@@ -708,10 +781,15 @@ export function computeAmountSegmentationAnalytics(
     a.month.localeCompare(b.month)
   );
 
+  const categoryBreakdown = Array.from(categoryMap.values()).sort(
+    (a, b) => b.totalDebit + b.totalCredit - (a.totalDebit + a.totalCredit)
+  );
+
   return {
     buckets: allBuckets,
     bankBreakdown,
     monthlyBreakdown,
+    categoryBreakdown,
     totalTransactions: totalTxCount,
     totalDebitCount,
     totalDebitAmount,

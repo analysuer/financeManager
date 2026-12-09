@@ -2,11 +2,14 @@ import React from 'react';
 import {
   BarChart3,
   Building2,
+  CreditCard,
+  FileUp,
   GitBranch,
   LayoutDashboard,
   ListOrdered,
   Settings,
   ShieldCheck,
+  TrendingUp,
   Users,
   X,
 } from 'lucide-react';
@@ -44,9 +47,9 @@ const PRIMARY_SECTIONS: PrimaryNavSection[] = [
   },
   {
     id: 'accounts',
-    label: 'Accounts & Statements',
+    label: 'Bank Accounts',
     icon: Building2,
-    matches: ['accounts', 'import', 'transfers'],
+    matches: ['accounts', 'transfers'],
   },
   {
     id: 'transactions',
@@ -55,22 +58,46 @@ const PRIMARY_SECTIONS: PrimaryNavSection[] = [
     matches: ['transactions', 'categories'],
   },
   {
-    id: 'people',
-    label: 'People & Merchants',
-    icon: Users,
-    matches: ['people'],
+    id: 'import',
+    label: 'Import Statements',
+    icon: FileUp,
+    matches: ['import'],
   },
   {
-    id: 'loans',
-    label: 'Loans & Money Flow',
+    id: 'people',
+    label: 'People & Lending',
+    icon: Users,
+    matches: ['people', 'loans'],
+  },
+  {
+    id: 'loans_emis',
+    label: 'Loans & EMIs',
+    icon: CreditCard,
+    matches: ['loans_emis'],
+  },
+  {
+    id: 'investments',
+    label: 'Investments',
+    icon: TrendingUp,
+    matches: ['investments'],
+  },
+  {
+    id: 'money_flow',
+    label: 'Money Flow',
     icon: GitBranch,
-    matches: ['loans', 'money_flow'],
+    matches: ['money_flow'],
   },
   {
     id: 'analytics',
     label: 'Analytics',
     icon: BarChart3,
     matches: ['analytics'],
+  },
+  {
+    id: 'settings',
+    label: 'Settings',
+    icon: Settings,
+    matches: ['settings'],
   },
 ];
 
@@ -86,20 +113,19 @@ export function Sidebar({
       return counts.pendingTransfers;
     }
     if (sectionId === 'transactions') {
-      const pending = (counts.classificationReview || 0) || counts.reviewQueue || counts.uncategorized;
+      const pending =
+        (counts.classificationReview || 0) || counts.reviewQueue || counts.uncategorized;
       return pending > 0 ? pending : undefined;
     }
-    if (sectionId === 'loans' && counts.activeLoans && counts.activeLoans > 0) {
+    if (sectionId === 'people' && counts.activeLoans && counts.activeLoans > 0) {
       return counts.activeLoans;
     }
     return undefined;
   };
 
-  const settingsActive = activePage === 'settings';
-
   const sidebarContent = (
     <div className="flex h-full flex-col border-r border-border bg-card">
-      {/* Brand Lockup */}
+      {/* Brand Lockup: finTrack */}
       <div className="flex h-15 items-center justify-between border-b border-border px-5">
         <button
           type="button"
@@ -118,18 +144,30 @@ export function Sidebar({
             className="shrink-0"
             aria-hidden="true"
           >
-            <rect width="28" height="28" rx="6" className="fill-primary" />
+            <rect width="28" height="28" rx="7" className="fill-primary" />
             <path
-              d="M7 18.5L11.5 13.5L15 16.5L21 9.5"
+              d="M7.5 19V11.5C7.5 9.84315 8.84315 8.5 10.5 8.5H15.5"
               stroke="white"
-              strokeWidth="2.2"
+              strokeWidth="2.1"
+              strokeLinecap="round"
+            />
+            <path
+              d="M7.5 14H14"
+              stroke="white"
+              strokeWidth="2.1"
+              strokeLinecap="round"
+            />
+            <path
+              d="M14.5 18.5L17.75 15.25L20.5 12"
+              stroke="white"
+              strokeWidth="2.1"
               strokeLinecap="round"
               strokeLinejoin="round"
             />
-            <circle cx="21" cy="9.5" r="1.75" fill="white" />
+            <circle cx="20.5" cy="12" r="1.5" fill="white" />
           </svg>
           <span className="font-display text-lg font-bold tracking-tight text-foreground whitespace-nowrap">
-            BankLens
+            fin<span className="text-primary">Track</span>
           </span>
         </button>
 
@@ -143,8 +181,8 @@ export function Sidebar({
         </button>
       </div>
 
-      {/* Six Primary Navigation Sections */}
-      <nav className="flex-1 space-y-1 overflow-y-auto px-3 py-5" aria-label="Primary Navigation">
+      {/* Ten Primary Navigation Sections */}
+      <nav className="flex-1 space-y-0.5 overflow-y-auto px-3 py-4" aria-label="Primary Navigation">
         {PRIMARY_SECTIONS.map((section) => {
           const Icon = section.icon;
           const active = section.matches.includes(activePage);
@@ -159,7 +197,7 @@ export function Sidebar({
                 onCloseMobile();
               }}
               className={cn(
-                'flex w-full items-center justify-between rounded-md px-3 py-2.5 text-sm font-medium transition-colors duration-150 cursor-pointer whitespace-nowrap',
+                'flex w-full items-center justify-between rounded-md px-3 py-2 text-sm font-medium transition-colors duration-150 cursor-pointer whitespace-nowrap',
                 active
                   ? 'bg-accent text-accent-foreground'
                   : 'text-muted-foreground hover:bg-secondary/70 hover:text-foreground'
@@ -189,33 +227,11 @@ export function Sidebar({
         })}
       </nav>
 
-      {/* Separate Settings & Backup Entry + Quiet Local Privacy Note */}
-      <div className="space-y-3 border-t border-border p-3">
-        <button
-          type="button"
-          onClick={() => {
-            onNavigate('settings');
-            onCloseMobile();
-          }}
-          className={cn(
-            'flex w-full items-center gap-2.5 rounded-md px-3 py-2 text-sm font-medium transition-colors duration-150 cursor-pointer whitespace-nowrap',
-            settingsActive
-              ? 'bg-accent text-accent-foreground'
-              : 'text-muted-foreground hover:bg-secondary/70 hover:text-foreground'
-          )}
-        >
-          <Settings
-            className={cn(
-              'h-4 w-4 shrink-0',
-              settingsActive ? 'text-primary' : 'text-muted-foreground'
-            )}
-          />
-          <span className="truncate">Settings &amp; Backup</span>
-        </button>
-
-        <div className="flex items-center gap-2 px-3 pb-1 text-[11px] text-muted-foreground">
+      {/* Quiet Local-First Footer */}
+      <div className="border-t border-border px-4 py-3">
+        <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
           <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-primary" />
-          <span>Offline local IndexedDB storage</span>
+          <span>Local browser storage · INR (₹)</span>
         </div>
       </div>
     </div>

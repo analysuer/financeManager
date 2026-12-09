@@ -29,6 +29,7 @@ import type {
   BankCode,
   CategorizationRule,
   Entity,
+  FinancialClassification,
   NavPage,
   PdfParserConfig,
   Transaction,
@@ -54,6 +55,11 @@ import {
   type BulkPreviewRow,
   type BulkStatementFileItem,
 } from '../lib/parser/bulkImportEngine';
+import {
+  FINANCIAL_CLASSIFICATIONS,
+  getClassificationMeta,
+  inferTransactionClassification,
+} from '../lib/engine/accountingEngine';
 import { formatDateDisplay, formatINR } from '../lib/utils';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card';
 import { Button } from './ui/button';
@@ -98,18 +104,20 @@ const TX_TYPES: Array<{ value: 'all' | TransactionType; label: string }> = [
 ];
 
 type PreviewStatusFilter =
-  | 'exceptions'
   | 'all'
+  | 'uncertain_cls'
+  | 'exceptions'
   | 'valid'
   | 'uncertain_dup'
   | 'exact_dup';
 
 const GUIDED_STEPS = [
-  { num: 1, label: 'Upload Statements' },
-  { num: 2, label: 'Identify Bank & Account' },
-  { num: 3, label: 'Extract & Validate' },
-  { num: 4, label: 'Review Exceptions' },
-  { num: 5, label: 'Confirm & Import' },
+  { num: 1, label: 'Select files' },
+  { num: 2, label: 'Detect bank & file type' },
+  { num: 3, label: 'Process statements' },
+  { num: 4, label: 'Preview transactions' },
+  { num: 5, label: 'Review uncertain classifications' },
+  { num: 6, label: 'Import confirmed transactions' },
 ];
 
 const PAGE_SIZE = 40;
@@ -126,6 +134,34 @@ function isRowException(row: BulkPreviewRow): boolean {
     row.duplicateStatus === 'uncertain' ||
     row.reconciliation?.status === 'mismatch'
   );
+}
+
+function getPreviewRowClassificationInfo(row: BulkPreviewRow): {
+  classification: FinancialClassification;
+  suggested?: FinancialClassification;
+  needsReview: boolean;
+} {
+  if (row.classificationEdited && row.classification) {
+    return {
+      classification: row.classification,
+      needsReview: false,
+    };
+  }
+  const inferred = inferTransactionClassification({
+    debit: row.debit,
+    credit: row.credit,
+    description: row.description,
+    originalNarration: row.originalNarration,
+    beneficiary: row.beneficiary,
+    transactionType: row.transactionType,
+    isInternalTransfer: false,
+  });
+  return {
+    classification: inferred.classification,
+    suggested: inferred.suggestedClassification,
+    needsReview:
+      inferred.classificationStatus === 'review' || inferred.classification === 'unclassified',
+  };
 }
 
 export function BulkStatementImporter({
@@ -149,15 +185,15 @@ export function BulkStatementImporter({
   const [existingDbTxs, setExistingDbTxs] = useState<Transaction[]>([]);
   const [passwordInputs, setPasswordInputs] = useState<Record<string, string>>({});
   const [expandedDiagId, setExpandedDiagId] = useState<string | null>(null);
-  const [showAllPreviewTable, setShowAllPreviewTable] = useState(false);
+  const [showAllPreviewTable, setShowAllPreviewTable] = useState(true);
   const [previousSnapshot, setPreviousSnapshot] = useState<BulkBatchSessionSnapshot | null>(() =>
     loadBulkBatchSnapshot()
   );
 
-  // Filters for review table (defaults to genuine exceptions only!)
+  // Filters for transaction preview & uncertain classification review
   const [statementFilter, setStatementFilter] = useState<string>('all');
   const [bankFilter, setBankFilter] = useState<string>('all');
-  const [statusFilter, setStatusFilter] = useState<PreviewStatusFilter>('exceptions');
+  const [statusFilter, setStatusFilter] = useState<PreviewStatusFilter>('all');
   const [txTypeFilter, setTxTypeFilter] = useState<'all' | TransactionType>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [previewPage, setPreviewPage] = useState<number>(1);
@@ -431,6 +467,26 @@ export function BulkStatementImporter({
     );
   };
 
+  const handleRowClassificationChange = (
+    statementId: string,
+    rowKey: string,
+    classification: FinancialClassification
+  ) => {
+    setItems((prev) =>
+      prev.map((it) => {
+        if (it.statementId !== statementId) return it;
+        return {
+          ...it,
+          rows: it.rows.map((r) =>
+            r.rowKey === rowKey
+              ? { ...r, classification, classificationEdited: true }
+              : r
+          ),
+        };
+      })
+    );
+  };
+
   const handleBulkSelectMode = (action: 'include_uncertain' | 'skip_uncertain') => {
     setItems((prev) =>
       prev.map((it) => {
@@ -458,6 +514,7 @@ export function BulkStatementImporter({
     const bankSet = new Set<string>();
     let totalValid = 0;
     let exceptionRowCount = 0;
+    let uncertainClsCount = 0;
     let exactDupCount = 0;
     let uncertainDupCount = 0;
     let selectedReadyCount = 0;
@@ -472,7 +529,12 @@ export function BulkStatementImporter({
         const hasErrors = r.validationErrors.length > 0;
         if (r.duplicateStatus === 'exact') exactDupCount++;
         else if (r.duplicateStatus === 'uncertain') uncertainDupCount++;
-        if (!hasErrors && r.duplicateStatus !== 'exact') totalValid++;
+        if (!hasErrors && r.duplicateStatus !== 'exact') {
+          totalValid++;
+          if (getPreviewRowClassificationInfo(r).needsReview) {
+            uncertainClsCount++;
+          }
+        }
         if (isRowException(r)) exceptionRowCount++;
         if (r.selected && !hasErrors) selectedReadyCount++;
         if (r.userSelectionOverride) hasCustomSelection = true;
@@ -499,6 +561,7 @@ export function BulkStatementImporter({
         totalExtracted: rows.length,
         totalValid,
         exceptionRowCount,
+        uncertainClsCount,
         exactDupCount,
         uncertainDupCount,
         selectedReadyCount,
@@ -515,7 +578,10 @@ export function BulkStatementImporter({
       if (bankFilter !== 'all' && r.bankName !== bankFilter) return false;
       if (txTypeFilter !== 'all' && r.transactionType !== txTypeFilter) return false;
 
-      if (statusFilter === 'exceptions') {
+      if (statusFilter === 'uncertain_cls') {
+        if (r.validationErrors.length > 0 || r.duplicateStatus === 'exact') return false;
+        if (!getPreviewRowClassificationInfo(r).needsReview) return false;
+      } else if (statusFilter === 'exceptions') {
         if (!isRowException(r)) return false;
       } else if (statusFilter === 'valid') {
         if (r.validationErrors.length > 0 || r.duplicateStatus === 'exact') return false;
@@ -544,13 +610,19 @@ export function BulkStatementImporter({
     return filteredRows.slice(start, start + PAGE_SIZE);
   }, [filteredRows, previewPage]);
 
-  // Determine active step for the 5-step guided stepper
+  // Determine active step for the 6-step finTrack import workflow
   const activeStepNum = useMemo(() => {
-    if (finalReport) return 5;
+    if (finalReport) return 6;
     if (items.length === 0) return 1;
     if (isBatchProcessing) return 3;
-    if (summaryMetrics.exceptionRowCount > 0 || summaryMetrics.failedStatements > 0) return 4;
-    if (summaryMetrics.totalValid > 0) return 5;
+    if (
+      summaryMetrics.uncertainClsCount > 0 ||
+      summaryMetrics.exceptionRowCount > 0 ||
+      summaryMetrics.failedStatements > 0
+    ) {
+      return 5;
+    }
+    if (summaryMetrics.totalValid > 0) return 6;
     return 2;
   }, [finalReport, items.length, isBatchProcessing, summaryMetrics]);
 
@@ -594,10 +666,10 @@ export function BulkStatementImporter({
     setFinalReport(null);
     setPasswordInputs({});
     setExpandedDiagId(null);
-    setShowAllPreviewTable(false);
+    setShowAllPreviewTable(true);
     setStatementFilter('all');
     setBankFilter('all');
-    setStatusFilter('exceptions');
+    setStatusFilter('all');
     setTxTypeFilter('all');
     setSearchQuery('');
     clearBulkBatchSnapshot();
@@ -821,14 +893,14 @@ export function BulkStatementImporter({
         </div>
       )}
 
-      {/* STEP 1: Upload Multiple Statements */}
+      {/* STEP 1: Select Statement Files */}
       <Card>
         <CardHeader className="pb-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <CardTitle className="text-base">Step 1. Upload Bank Statements</CardTitle>
+              <CardTitle className="text-base">Step 1. Select Bank Statement Files</CardTitle>
               <CardDescription>
-                Select or drop one or more PDF, Excel (.xlsx, .xls), or CSV statements. Everything is processed locally in your browser.
+                Select or drop one or more PDF, Excel (.xlsx, .xls), or CSV bank statements together. All processing stays local in your browser.
               </CardDescription>
             </div>
             {items.length > 0 && (
@@ -911,19 +983,19 @@ export function BulkStatementImporter({
         </CardContent>
       </Card>
 
-      {/* STEP 2 & 3: Identified Banks, Accounts & Validation Progress */}
+      {/* STEP 2 & 3: Detect Bank & File Type + Process Statements */}
       {items.length > 0 && (
         <Card>
           <CardHeader className="border-b border-border pb-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <CardTitle className="text-base">
-                  Step 2 &amp; 3. Identified Banks, Accounts &amp; Validation
+                  Step 2 &amp; 3. Detect Bank, File Type &amp; Process Statements
                 </CardTitle>
                 <CardDescription>
                   {isBatchProcessing
-                    ? `Validating statements locally (${summaryMetrics.processedFiles}/${summaryMetrics.totalFiles})...`
-                    : `${summaryMetrics.parsedFiles} of ${summaryMetrics.totalFiles} statements validated · ${summaryMetrics.totalValid} valid transactions ready`}
+                    ? `Processing statements locally (${summaryMetrics.processedFiles}/${summaryMetrics.totalFiles})...`
+                    : `${summaryMetrics.parsedFiles} of ${summaryMetrics.totalFiles} statements processed · ${summaryMetrics.totalValid} valid transactions ready`}
                 </CardDescription>
               </div>
               {items.some((i) => i.status === 'error') && (
@@ -1139,6 +1211,25 @@ export function BulkStatementImporter({
                         </Button>
                       )}
 
+                      {item.diagnostics && (
+                        <Button
+                          variant={expandedDiagId === item.id ? 'secondary' : 'ghost'}
+                          size="sm"
+                          className="h-8 px-2 text-xs text-muted-foreground"
+                          onClick={() =>
+                            setExpandedDiagId((prev) => (prev === item.id ? null : item.id))
+                          }
+                          title="View per-file extraction validation report"
+                        >
+                          Report
+                          {expandedDiagId === item.id ? (
+                            <ChevronUp className="h-3.5 w-3.5" />
+                          ) : (
+                            <ChevronDown className="h-3.5 w-3.5" />
+                          )}
+                        </Button>
+                      )}
+
                       {item.fileFormat === 'pdf' && onOpenInSingleDebugger && (
                         <Button
                           variant="ghost"
@@ -1199,43 +1290,102 @@ export function BulkStatementImporter({
                         className="h-7 w-28 font-mono text-xs"
                         aria-label="Masked account number"
                       />
-                      {item.diagnostics && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setExpandedDiagId((prev) => (prev === item.id ? null : item.id))
-                          }
-                          className="ml-auto inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
-                        >
-                          {expandedDiagId === item.id ? 'Hide details' : 'Details'}
-                          {expandedDiagId === item.id ? (
-                            <ChevronUp className="h-3 w-3" />
-                          ) : (
-                            <ChevronDown className="h-3 w-3" />
-                          )}
-                        </button>
-                      )}
                     </div>
                   )}
 
                   {expandedDiagId === item.id && item.diagnostics && (
-                    <div className="mt-2.5 flex flex-wrap items-center gap-x-5 gap-y-1 border-t border-border pt-2.5 text-[11px] text-muted-foreground">
-                      <span>Strategy: {item.diagnostics.strategyUsed}</span>
-                      <span className="font-mono tabular-nums">
-                        Rows: {item.diagnostics.successfullyParsed}/{item.diagnostics.totalRowsDetected}
-                      </span>
-                      <span className="font-mono tabular-nums">
-                        Unrecognized: {item.diagnostics.unrecognizedRows.length}
-                      </span>
-                      {item.metadata.openingBalance !== undefined && (
-                        <span className="font-mono tabular-nums">
-                          Opening: {formatINR(item.metadata.openingBalance)}
+                    <div className="mt-2.5 space-y-2 border-t border-border pt-2.5 text-[11px] text-muted-foreground">
+                      <div className="flex flex-wrap items-center gap-x-5 gap-y-1">
+                        <span>
+                          Strategy: <strong className="font-medium text-foreground">{item.diagnostics.strategyUsed}</strong>
                         </span>
-                      )}
-                      {item.metadata.closingBalance !== undefined && (
-                        <span className="font-mono tabular-nums">
-                          Closing: {formatINR(item.metadata.closingBalance)}
+                        <span>
+                          Method:{' '}
+                          <strong className="font-medium text-foreground">
+                            {item.diagnostics.extractionMethod === 'hybrid_ocr'
+                              ? 'Hybrid OCR'
+                              : item.diagnostics.extractionMethod === 'ocr'
+                                ? 'Local OCR'
+                                : item.diagnostics.extractionMethod === 'tabular'
+                                  ? `${item.fileFormat.toUpperCase()} Tabular`
+                                  : 'Digital Text'}
+                          </strong>
                         </span>
+                        <span className="font-mono tabular-nums">
+                          Pages: {item.diagnostics.pagesProcessed}/{item.diagnostics.totalPages}
+                        </span>
+                        <span className="font-mono tabular-nums">
+                          Extracted: {item.diagnostics.totalRowsDetected} · Parsed:{' '}
+                          {item.diagnostics.successfullyParsed} · Valid: {item.diagnostics.validCount}
+                        </span>
+                        <span className="font-mono tabular-nums">
+                          Skipped: {item.diagnostics.skippedRows} · Uncertain:{' '}
+                          {item.diagnostics.uncertainRowCount ?? 0} · Unrecognized:{' '}
+                          {item.diagnostics.unrecognizedRows.length}
+                        </span>
+                        {item.diagnostics.parsingConfidence !== undefined &&
+                          item.diagnostics.parsingConfidence > 0 && (
+                            <span className="font-mono tabular-nums">
+                              Confidence: {item.diagnostics.parsingConfidence}%
+                            </span>
+                          )}
+                      </div>
+
+                      {item.diagnostics.balanceReconciliation.status !== 'unavailable' &&
+                        item.diagnostics.balanceReconciliation.openingBalance !== undefined &&
+                        item.diagnostics.balanceReconciliation.closingBalance !== undefined && (
+                          <div className="font-mono tabular-nums">
+                            Balance Check: Open{' '}
+                            {formatINR(item.diagnostics.balanceReconciliation.openingBalance)} + Cr{' '}
+                            {formatINR(item.diagnostics.balanceReconciliation.totalCredits)} − Dr{' '}
+                            {formatINR(item.diagnostics.balanceReconciliation.totalDebits)} = Exp{' '}
+                            {formatINR(
+                              item.diagnostics.balanceReconciliation.expectedClosingBalance ?? 0
+                            )}{' '}
+                            vs Actual{' '}
+                            {formatINR(item.diagnostics.balanceReconciliation.closingBalance)}{' '}
+                            <span
+                              className={
+                                item.diagnostics.balanceReconciliation.status === 'matched'
+                                  ? 'font-sans font-medium text-emerald-600 dark:text-emerald-400'
+                                  : 'font-sans font-medium text-amber-600 dark:text-amber-400'
+                              }
+                            >
+                              (
+                              {item.diagnostics.balanceReconciliation.status === 'matched'
+                                ? 'Matched'
+                                : `Diff ${formatINR(
+                                    Math.abs(item.diagnostics.balanceReconciliation.discrepancy ?? 0)
+                                  )}`}
+                              )
+                            </span>
+                          </div>
+                        )}
+
+                      {item.diagnostics.skippedReasonCounts &&
+                        Object.keys(item.diagnostics.skippedReasonCounts).length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-medium text-foreground">Skipped reasons:</span>
+                            {Object.entries(item.diagnostics.skippedReasonCounts)
+                              .sort((a, b) => b[1] - a[1])
+                              .slice(0, 6)
+                              .map(([reason, count]) => (
+                                <span
+                                  key={reason}
+                                  className="rounded border border-border bg-secondary/30 px-1.5 py-0.5 text-[10px] text-foreground"
+                                >
+                                  {reason} ({count})
+                                </span>
+                              ))}
+                          </div>
+                        )}
+
+                      {item.diagnostics.parsingErrors.length > 0 && (
+                        <ul className="list-disc space-y-0.5 pl-4 text-amber-700 dark:text-amber-300">
+                          {item.diagnostics.parsingErrors.slice(0, 4).map((note, idx) => (
+                            <li key={idx}>{note}</li>
+                          ))}
+                        </ul>
                       )}
                     </div>
                   )}
@@ -1246,23 +1396,29 @@ export function BulkStatementImporter({
         </Card>
       )}
 
-      {/* STEP 4 & 5: Exceptions Review + Confirm & Import */}
+      {/* STEP 4, 5 & 6: Preview Transactions, Review Uncertain Classifications & Import */}
       {summaryMetrics.totalExtracted > 0 && !isBatchProcessing && (
         <Card>
           <CardHeader className="border-b border-border pb-4">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div>
                 <CardTitle className="text-base">
-                  Step 4 &amp; 5. Review Exceptions &amp; Confirm Import
+                  Step 4, 5 &amp; 6. Preview Transactions, Review Classifications &amp; Import
                 </CardTitle>
                 <CardDescription>
-                  {hasGenuineExceptions
-                    ? `${summaryMetrics.exceptionRowCount} transaction exception${
-                        summaryMetrics.exceptionRowCount === 1 ? '' : 's'
-                      } require your attention. ${summaryMetrics.exactDupCount} exact duplicate${
+                  {summaryMetrics.uncertainClsCount > 0 || hasGenuineExceptions
+                    ? `${summaryMetrics.totalValid} valid transactions ready · ${summaryMetrics.uncertainClsCount} uncertain classification${
+                        summaryMetrics.uncertainClsCount === 1 ? '' : 's'
+                      }${
+                        summaryMetrics.exceptionRowCount > 0
+                          ? ` · ${summaryMetrics.exceptionRowCount} exception${
+                              summaryMetrics.exceptionRowCount === 1 ? '' : 's'
+                            }`
+                          : ''
+                      }. ${summaryMetrics.exactDupCount} exact duplicate${
                         summaryMetrics.exactDupCount === 1 ? '' : 's'
                       } will be skipped automatically.`
-                    : `All ${summaryMetrics.totalValid} valid transactions passed checks with zero exceptions. ${
+                    : `All ${summaryMetrics.totalValid} valid transactions are ready to import. ${
                         summaryMetrics.exactDupCount > 0
                           ? `${summaryMetrics.exactDupCount} exact duplicates will be skipped automatically.`
                           : ''
@@ -1287,7 +1443,7 @@ export function BulkStatementImporter({
                   disabled={isCommitting || summaryMetrics.totalValid === 0}
                 >
                   {isCommitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                  Confirm &amp; Import ({summaryMetrics.totalValid})
+                  Import Confirmed Transactions ({summaryMetrics.totalValid})
                 </Button>
               </div>
             </div>
@@ -1299,6 +1455,18 @@ export function BulkStatementImporter({
                   Valid ready:{' '}
                   <strong className="font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
                     {summaryMetrics.totalValid}
+                  </strong>
+                </span>
+                <span>
+                  Uncertain classifications:{' '}
+                  <strong
+                    className={`font-mono tabular-nums ${
+                      summaryMetrics.uncertainClsCount > 0
+                        ? 'text-amber-600 dark:text-amber-400'
+                        : 'text-foreground'
+                    }`}
+                  >
+                    {summaryMetrics.uncertainClsCount}
                   </strong>
                 </span>
                 <span>
@@ -1322,6 +1490,20 @@ export function BulkStatementImporter({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
+                {summaryMetrics.uncertainClsCount > 0 && (
+                  <Button
+                    variant={statusFilter === 'uncertain_cls' ? 'default' : 'outline'}
+                    size="sm"
+                    className="h-7 px-2.5 text-xs"
+                    onClick={() => {
+                      setShowAllPreviewTable(true);
+                      setStatusFilter(statusFilter === 'uncertain_cls' ? 'all' : 'uncertain_cls');
+                    }}
+                  >
+                    Review Uncertain ({summaryMetrics.uncertainClsCount})
+                  </Button>
+                )}
+
                 {summaryMetrics.uncertainDupCount > 0 && (
                   <>
                     <Button
@@ -1330,7 +1512,7 @@ export function BulkStatementImporter({
                       className="h-7 px-2 text-xs"
                       onClick={() => handleBulkSelectMode('skip_uncertain')}
                     >
-                      Skip Uncertain ({summaryMetrics.uncertainDupCount})
+                      Skip Uncertain Dups ({summaryMetrics.uncertainDupCount})
                     </Button>
                     <Button
                       variant="ghost"
@@ -1338,39 +1520,31 @@ export function BulkStatementImporter({
                       className="h-7 px-2 text-xs"
                       onClick={() => handleBulkSelectMode('include_uncertain')}
                     >
-                      Keep Uncertain
+                      Keep Uncertain Dups
                     </Button>
                   </>
                 )}
 
                 <Button
-                  variant="outline"
+                  variant="ghost"
                   size="sm"
-                  className="h-7 px-2.5 text-xs"
-                  onClick={() => {
-                    const next = !showAllPreviewTable;
-                    setShowAllPreviewTable(next);
-                    setStatusFilter(next ? 'all' : 'exceptions');
-                  }}
+                  className="h-7 px-2 text-xs text-muted-foreground"
+                  onClick={() => setShowAllPreviewTable((v) => !v)}
                 >
-                  {showAllPreviewTable
-                    ? 'Show Exceptions Only'
-                    : `Inspect All Rows (${summaryMetrics.totalExtracted})`}
+                  {showAllPreviewTable ? 'Hide Preview' : `Show Preview (${summaryMetrics.totalExtracted})`}
                 </Button>
               </div>
             </div>
           </CardHeader>
 
-          {/* Show table immediately if there are genuine exceptions OR user opted to inspect all rows */}
-          {summaryMetrics.exceptionRowCount === 0 && !showAllPreviewTable ? (
-            <CardContent className="flex items-center justify-between gap-4 py-6 text-xs">
+          {!showAllPreviewTable ? (
+            <CardContent className="flex items-center justify-between gap-4 py-5 text-xs">
               <div className="flex items-center gap-2.5 text-foreground">
                 <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
                 <span>
-                  No exceptions found across {summaryMetrics.parsedFiles} statement
-                  {summaryMetrics.parsedFiles === 1 ? '' : 's'}. Click{' '}
-                  <strong>Confirm &amp; Import</strong> above to save all{' '}
-                  {summaryMetrics.totalValid} transactions locally.
+                  {summaryMetrics.totalValid} transactions ready across {summaryMetrics.parsedFiles}{' '}
+                  statement{summaryMetrics.parsedFiles === 1 ? '' : 's'}. Click{' '}
+                  <strong>Import Confirmed Transactions</strong> above to save locally.
                 </span>
               </div>
             </CardContent>
@@ -1391,13 +1565,16 @@ export function BulkStatementImporter({
                 <SelectNative
                   value={statusFilter}
                   onChange={(e) => setStatusFilter(e.target.value as PreviewStatusFilter)}
-                  className="h-8 w-44 text-xs"
+                  className="h-8 w-52 text-xs"
                   aria-label="Filter row status"
                 >
-                  <option value="exceptions">
-                    Exceptions Only ({summaryMetrics.exceptionRowCount})
-                  </option>
                   <option value="all">All Rows ({summaryMetrics.totalExtracted})</option>
+                  <option value="uncertain_cls">
+                    Uncertain Classifications ({summaryMetrics.uncertainClsCount})
+                  </option>
+                  <option value="exceptions">
+                    Exceptions ({summaryMetrics.exceptionRowCount})
+                  </option>
                   <option value="valid">Valid Ready ({summaryMetrics.totalValid})</option>
                   <option value="uncertain_dup">
                     Uncertain Duplicates ({summaryMetrics.uncertainDupCount})
@@ -1461,10 +1638,10 @@ export function BulkStatementImporter({
                     <tr>
                       <th className="w-9 px-3 py-2.5 text-center font-medium">Keep</th>
                       <th className="px-3 py-2.5 font-medium">Date</th>
-                      <th className="px-3 py-2.5 font-medium">Bank / File</th>
+                      <th className="px-3 py-2.5 font-medium">Bank / Account</th>
                       <th className="px-3 py-2.5 font-medium">Description</th>
-                      <th className="px-3 py-2.5 text-right font-medium">Debit</th>
-                      <th className="px-3 py-2.5 text-right font-medium">Credit</th>
+                      <th className="px-3 py-2.5 text-right font-medium">Amount</th>
+                      <th className="px-3 py-2.5 font-medium">Classification</th>
                       <th className="px-3 py-2.5 font-medium">Status</th>
                     </tr>
                   </thead>
@@ -1480,6 +1657,8 @@ export function BulkStatementImporter({
                         const hasErrors = row.validationErrors.length > 0;
                         const isExactDup = row.duplicateStatus === 'exact';
                         const isUncertainDup = row.duplicateStatus === 'uncertain';
+                        const clsInfo = getPreviewRowClassificationInfo(row);
+                        const isCredit = row.credit > 0;
 
                         return (
                           <tr
@@ -1509,7 +1688,7 @@ export function BulkStatementImporter({
                             <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px] tabular-nums text-foreground">
                               {row.date ? formatDateDisplay(row.date) : 'Invalid'}
                             </td>
-                            <td className="max-w-[180px] px-3 py-2.5">
+                            <td className="max-w-[170px] px-3 py-2.5">
                               <div className="truncate font-medium text-foreground">
                                 {row.bankName}
                               </div>
@@ -1517,7 +1696,7 @@ export function BulkStatementImporter({
                                 {row.sourceFileName}
                               </div>
                             </td>
-                            <td className="max-w-sm px-3 py-2.5">
+                            <td className="max-w-xs px-3 py-2.5">
                               <div className="truncate font-medium text-foreground">
                                 {row.beneficiary || row.description}
                               </div>
@@ -1538,11 +1717,60 @@ export function BulkStatementImporter({
                                 </div>
                               )}
                             </td>
-                            <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono tabular-nums text-foreground">
-                              {row.debit > 0 ? formatINR(row.debit) : '—'}
+                            <td
+                              className={`whitespace-nowrap px-3 py-2.5 text-right font-mono font-medium tabular-nums ${
+                                isCredit
+                                  ? 'text-emerald-600 dark:text-emerald-400'
+                                  : 'text-red-600 dark:text-red-400'
+                              }`}
+                            >
+                              {isCredit
+                                ? `+${formatINR(row.credit)}`
+                                : row.debit > 0
+                                  ? `−${formatINR(row.debit)}`
+                                  : '—'}
                             </td>
-                            <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
-                              {row.credit > 0 ? formatINR(row.credit) : '—'}
+                            <td className="whitespace-nowrap px-3 py-2.5">
+                              {hasErrors || isExactDup ? (
+                                <span className="text-muted-foreground">—</span>
+                              ) : (
+                                <SelectNative
+                                  value={
+                                    row.classificationEdited && row.classification
+                                      ? row.classification
+                                      : clsInfo.classification
+                                  }
+                                  onChange={(e) =>
+                                    handleRowClassificationChange(
+                                      row.statementId,
+                                      row.rowKey,
+                                      e.target.value as FinancialClassification
+                                    )
+                                  }
+                                  aria-label={`Classification for ${row.description}`}
+                                  className={`h-7 w-40 text-[11px] ${
+                                    clsInfo.needsReview
+                                      ? 'border-amber-400/70 text-amber-700 dark:text-amber-300'
+                                      : ''
+                                  }`}
+                                >
+                                  {FINANCIAL_CLASSIFICATIONS.map((c) => (
+                                    <option key={c.id} value={c.id}>
+                                      {c.id === clsInfo.suggested && clsInfo.needsReview
+                                        ? `${c.shortLabel} (Suggested)`
+                                        : c.shortLabel}
+                                    </option>
+                                  ))}
+                                </SelectNative>
+                              )}
+                              {!hasErrors &&
+                                !isExactDup &&
+                                clsInfo.needsReview &&
+                                clsInfo.suggested && (
+                                  <div className="mt-0.5 text-[10px] text-amber-600 dark:text-amber-400">
+                                    Suggested: {getClassificationMeta(clsInfo.suggested).shortLabel}
+                                  </div>
+                                )}
                             </td>
                             <td className="whitespace-nowrap px-3 py-2.5">
                               {hasErrors ? (
@@ -1559,9 +1787,13 @@ export function BulkStatementImporter({
                                 <span className="font-medium text-amber-600 dark:text-amber-400">
                                   Balance Check
                                 </span>
+                              ) : clsInfo.needsReview ? (
+                                <span className="font-medium text-amber-600 dark:text-amber-400">
+                                  Review
+                                </span>
                               ) : (
                                 <span className="font-medium text-emerald-600 dark:text-emerald-400">
-                                  Valid
+                                  Ready
                                 </span>
                               )}
                             </td>

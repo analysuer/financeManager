@@ -297,12 +297,43 @@ export function PeopleMerchantsPage({
         b.entityId === selectedMetrics.entity.id ||
         b.borrowerName.toLowerCase() === selectedMetrics.entity.name.toLowerCase()
     );
+
+    // Also include unlinked lending/recovery/interest txs on this entity not covered by LoanRecords
+    const linkedLoanTxIds = new Set(loans.map((l) => l.disbursementTxId).filter(Boolean));
+    const linkedRepTxIds = new Set(loanRepayments.map((r) => r.transactionId).filter(Boolean));
+    let unlinkedLent = 0;
+    let unlinkedPrincipal = 0;
+    let unlinkedInterest = 0;
+    for (const tx of selectedMetrics.transactions) {
+      if (tx.classification === 'money_lent' && !linkedLoanTxIds.has(tx.id)) {
+        unlinkedLent += tx.debit;
+      } else if (
+        (tx.loanRepaymentPrincipal !== undefined || tx.loanRepaymentInterest !== undefined) &&
+        !linkedRepTxIds.has(tx.id)
+      ) {
+        unlinkedPrincipal += Math.max(0, tx.loanRepaymentPrincipal || 0);
+        unlinkedInterest += Math.max(0, tx.loanRepaymentInterest || 0);
+      } else if (tx.classification === 'loan_principal_recovered' && !linkedRepTxIds.has(tx.id)) {
+        unlinkedPrincipal += tx.credit;
+      } else if (tx.classification === 'loan_interest_received' && !linkedRepTxIds.has(tx.id)) {
+        unlinkedInterest += tx.credit;
+      }
+    }
+
+    const totalLent = (matchingBorrower?.totalLent || 0) + unlinkedLent;
+    const principalRecovered =
+      (matchingBorrower?.totalPrincipalRecovered || 0) + unlinkedPrincipal;
+    const outstandingLoan = Math.max(0, totalLent - principalRecovered);
+    const loanInterestEarned =
+      (matchingBorrower?.totalInterestReceived || 0) + unlinkedInterest;
+
     return {
       actualExpense,
       actualIncome,
-      totalLent: matchingBorrower?.totalLent || 0,
-      outstandingLoan: matchingBorrower?.totalOutstandingPrincipal || 0,
-      loanInterestEarned: matchingBorrower?.totalInterestReceived || 0,
+      totalLent,
+      principalRecovered,
+      outstandingLoan,
+      loanInterestEarned,
     };
   }, [selectedMetrics, loans, loanRepayments, transactions, entities]);
 
@@ -1155,12 +1186,26 @@ export function PeopleMerchantsPage({
                           {formatINR(selectedEntityAccounting.actualIncome)}
                         </strong>
                       </span>
-                      {selectedEntityAccounting.totalLent > 0 && (
+                      {(selectedEntityAccounting.totalLent > 0 ||
+                        selectedEntityAccounting.principalRecovered > 0 ||
+                        selectedEntityAccounting.loanInterestEarned > 0) && (
                         <>
                           <span className="text-muted-foreground">
-                            Loans Lent:{' '}
+                            Money Lent:{' '}
                             <strong className="font-mono tabular-nums text-foreground">
                               {formatINR(selectedEntityAccounting.totalLent)}
+                            </strong>
+                          </span>
+                          <span className="text-muted-foreground">
+                            Principal Recovered:{' '}
+                            <strong className="font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                              {formatINR(selectedEntityAccounting.principalRecovered)}
+                            </strong>
+                          </span>
+                          <span className="text-muted-foreground">
+                            Interest Received:{' '}
+                            <strong className="font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                              {formatINR(selectedEntityAccounting.loanInterestEarned)}
                             </strong>
                           </span>
                           <span className="text-muted-foreground">
@@ -1648,7 +1693,7 @@ export function PeopleMerchantsPage({
                 Suggested Duplicate Identities
               </h2>
               <p className="text-xs text-muted-foreground">
-                Detected across similar names, space/prefix variations, UPI IDs, and account numbers. BankLens never auto-merges without your confirmation.
+                Detected across similar names, space/prefix variations, UPI IDs, and account numbers. finTrack never auto-merges without your confirmation.
               </p>
             </div>
             {dismissedDuplicatePairs.size > 0 && (

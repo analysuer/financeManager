@@ -12,6 +12,8 @@ import type {
   PdfRowFieldBoxes,
   PdfVisualColumnCluster,
   RowReconciliationResult,
+  SkippedRowCategory,
+  SkippedRowDetail,
   UnrecognizedRow,
 } from '../../types/finance';
 import { computeDedupeHash, parseNarration } from './narrationParser';
@@ -218,6 +220,29 @@ export function detectBalanceMarkerRole(narration: string): BalanceMarkerDetecti
     };
   }
 
+  // Clear Available / Ledger / MOD / Summary Balance rows (never ordinary transactions)
+  if (
+    /^(?:effective\s+)?(?:available|avail\.?|ledger|clear(?:ed)?|unclear(?:ed)?|mod|hold|lien|net|total)\s+(?:bal(?:ance)?|amt|amount)\b/i.test(
+      clean
+    ) ||
+    /\b(?:available\s+balance|effective\s+available\s+balance|ledger\s+balance|mod\s+balance|uncleared\s+balance|average\s+quarterly\s+balance|statement\s+summary|summary\s+of\s+balances|transaction\s+total|grand\s+total|total\s+debits?|total\s+credits?|total\s+withdrawals?|total\s+deposits?)\b/i.test(
+      clean
+    )
+  ) {
+    if (/\b(UPI|NEFT|IMPS|RTGS|POS|ATM|ATW|CHQ|CHEQUE)\b/i.test(clean)) {
+      return {
+        role: 'transaction',
+        isUncertain: true,
+        reason: 'Contains available/summary balance wording alongside payment markers — verify manually',
+      };
+    }
+    return {
+      role: 'excluded_header_footer',
+      isUncertain: false,
+      reason: 'Detected available/summary balance figure (excluded from transactions)',
+    };
+  }
+
   // Clear Carried Forward / Page Total markers
   if (
     /^(?:to\s+|by\s+)?(?:bal(?:ance)?\s*c\/?f|bal(?:ance)?\s*c\/fwd|carried\s+forward|c\/f\b|c\/fwd\b|page\s+total|sub[\s-]*total|total\s+carried)\b/i.test(
@@ -234,7 +259,7 @@ export function detectBalanceMarkerRole(narration: string): BalanceMarkerDetecti
 
   // Ambiguous balance-related phrasing without payment mode -> send to manual review
   if (
-    /^(?:balance|bal\.?|opening|closing|b\s*\/\s*f|c\s*\/\s*f|forward)\b/i.test(clean) &&
+    /^(?:balance|bal\.?|opening|closing|available|b\s*\/\s*f|c\s*\/\s*f|forward)\b/i.test(clean) &&
     !/\b(UPI|NEFT|IMPS|RTGS|POS|ATM|CHQ|CHEQUE|SALARY|TRANSFER)\b/i.test(clean)
   ) {
     return {
@@ -857,10 +882,26 @@ export function parsePdfWithManualConfig(params: {
 
   const records: ManualRecord[] = [];
   const unrecognizedRows: UnrecognizedRow[] = [];
+  const skippedRowDetails: SkippedRowDetail[] = [];
+  const skippedReasonCounts: Record<string, number> = {};
   const parsingErrors: string[] = [];
   let skippedRows = 0;
   let printedOpeningBalance: number | undefined;
   let printedClosingBalance: number | undefined;
+
+  const recordSkipped = (
+    pageNum: number | undefined,
+    rowIndex: number,
+    rawText: string,
+    category: SkippedRowCategory,
+    reason: string
+  ) => {
+    skippedRows++;
+    skippedReasonCounts[reason] = (skippedReasonCounts[reason] || 0) + 1;
+    if (skippedRowDetails.length < 300) {
+      skippedRowDetails.push({ pageNum, rowIndex, rawText, category, reason });
+    }
+  };
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -868,7 +909,13 @@ export function parsePdfWithManualConfig(params: {
     if (!clean) continue;
 
     if (isGenericHeaderOrFooterLine(clean, config.skipPatterns)) {
-      skippedRows++;
+      recordSkipped(
+        line.pageNum,
+        i + 1,
+        clean,
+        'footer_metadata',
+        'Statement header, footer, or custom skip pattern'
+      );
       continue;
     }
 
@@ -895,11 +942,11 @@ export function parsePdfWithManualConfig(params: {
       !parseCellAmount(balanceCell.text).hasNumber;
 
     if (looksLikeHeaderRow) {
-      skippedRows++;
+      recordSkipped(line.pageNum, i + 1, clean, 'header', 'Repeated table column header row');
       continue;
     }
 
-    // Check if undated opening/closing balance summary line
+    // Check if undated opening/closing/available balance summary line
     const markerCheck = detectBalanceMarkerRole(descCell.text || clean);
     if (!parsedDate && isNonTransactionRole(markerCheck.role)) {
       const balAmt =
@@ -919,7 +966,21 @@ export function parsePdfWithManualConfig(params: {
           printedClosingBalance = signed;
         }
       }
-      skippedRows++;
+      const skipCat: SkippedRowCategory =
+        markerCheck.role === 'opening_balance'
+          ? 'opening_balance'
+          : markerCheck.role === 'closing_balance'
+            ? 'closing_balance'
+            : markerCheck.role === 'carried_forward'
+              ? 'carried_forward'
+              : 'available_balance';
+      recordSkipped(
+        line.pageNum,
+        i + 1,
+        clean,
+        skipCat,
+        markerCheck.reason || 'Non-transaction balance or summary row'
+      );
       continue;
     }
 
@@ -1035,7 +1096,13 @@ export function parsePdfWithManualConfig(params: {
         reason: 'Contains numeric values in mapped columns but no valid date in the mapped Date X-range',
       });
     } else {
-      skippedRows++;
+      recordSkipped(
+        line.pageNum,
+        i + 1,
+        clean,
+        'footer_metadata',
+        'Non-transaction metadata or unmapped text outside transaction rows'
+      );
     }
   }
 
@@ -1292,10 +1359,30 @@ export function parsePdfWithManualConfig(params: {
   const rangeCenter = (r?: PdfColumnRange) =>
     r ? Math.round((r.xMin + r.xMax) / 2) : undefined;
 
+  const uncertainRowCount = previews.filter(
+    (r) =>
+      !isNonTransactionRole(r.rowRole) &&
+      (r.needsManualReview || r.isUncertainOcr || r.reconciliation?.status === 'mismatch')
+  ).length;
+  const activeForConf = previews.filter((r) => !isNonTransactionRole(r.rowRole));
+  const parsingConfidence =
+    activeForConf.length > 0
+      ? Math.round(
+          activeForConf.reduce((sum, r) => sum + (r.extractionConfidence ?? 80), 0) /
+            activeForConf.length
+        )
+      : 0;
+
   const diagnostics: ExtractionDiagnostics = {
     fileType: 'pdf',
     detectedBank: config.bankCode,
     strategyUsed: strategyLabel,
+    statementFormat:
+      config.columns.amount
+        ? 'Manual Column Mapping (Combined Amount + Dr/Cr)'
+        : 'Manual Column Mapping (Separate Debit / Credit)',
+    bankDetectionConfidence: 'high',
+    bankDetectionReason: `User-configured manual parser template "${config.name}"`,
     extractionMethod: 'digital_text',
     totalPages,
     pagesProcessed: distinctPages.size,
@@ -1304,8 +1391,12 @@ export function parsePdfWithManualConfig(params: {
     successfullyParsed: previews.length,
     validCount,
     invalidCount,
+    uncertainRowCount,
     skippedRows,
+    skippedRowDetails,
+    skippedReasonCounts,
     duplicateCount,
+    parsingConfidence,
     parsingErrors,
     unrecognizedRows,
     balanceReconciliation,

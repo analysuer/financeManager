@@ -10,6 +10,8 @@ import type {
   PdfFieldBoundingBox,
   PdfRowFieldBoxes,
   PdfVisualColumnCluster,
+  SkippedRowCategory,
+  SkippedRowDetail,
   UnrecognizedRow,
 } from '../../types/finance';
 import { computeDedupeHash, parseNarration } from './narrationParser';
@@ -425,21 +427,26 @@ const SLICE_SIGNATURE_LINE_REGEX = new RegExp(
   'i'
 );
 
+export interface BankDetectionResult {
+  strategy: BankPdfStrategy;
+  detectedBank: BankCode;
+  confidence: 'high' | 'medium' | 'low';
+  reason: string;
+  mismatchWarning?: string;
+}
+
 /**
  * Detects which bank issued a PDF statement strictly from document header/footer/metadata lines
  * (excluding transaction narration lines so beneficiary bank names/IFSCs like "Abhigyan Gupta-SBI"
  * or "RAJAT SONI-BKID0" or "HDFC0000240" never misclassify the issuing bank), plus structural
- * statement signatures. Never silently defaults unknown statements to HDFC.
+ * statement signatures. Also reports confidence, evidence reason, and warns if a manual override
+ * conflicts with strong document header evidence.
  */
-export function detectBankFromPdfLines(
+export function detectBankWithEvidence(
   lines: PdfPositionedLine[],
   hint?: BankCode,
   forceBankStrategy = false
-): BankPdfStrategy {
-  if (forceBankStrategy && hint && BANK_STRATEGIES[hint]) {
-    return BANK_STRATEGIES[hint];
-  }
-
+): BankDetectionResult {
   // Collect ONLY non-transaction metadata/header/footer lines so counterparty IFSCs inside
   // transaction narrations never pollute bank detection.
   const firstTxIdx = lines.findIndex((l) => {
@@ -492,50 +499,95 @@ export function detectBankFromPdfLines(
     BOI: 0,
     GENERIC: 0,
   };
+  const reasons: Record<BankCode, string[]> = {
+    HDFC: [],
+    SBI: [],
+    ICICI: [],
+    AXIS: [],
+    KOTAK: [],
+    PNB: [],
+    SLICE: [],
+    BOI: [],
+    GENERIC: [],
+  };
 
   // Strong bank identity matches (strictly in document header/footer/metadata)
-  if (/SLICE\s+SMALL\s+FINANCE|NORTH\s+EAST\s+SMALL\s+FINANCE|SLICE\s+ACCOUNT|SLICE\s+SAVINGS|SLICE\s+BANK|SLICEPAY|NESF0\d{6}|GARAGEPRENEURS|SLICEIT\.COM/.test(metaText)) {
+  if (/SLICE\s+SMALL\s+FINANCE|NORTH\s+EAST\s+SMALL\s+FINANCE|NESFB|SLICE\s+ACCOUNT|SLICE\s+SAVINGS|SLICE\s+BANK|SLICEPAY|NESF0\d{6}|GARAGEPRENEURS|SLICEIT\.COM/.test(metaText)) {
     scores.SLICE += 6;
+    reasons.SLICE.push('Header/footer matched Slice Small Finance Bank / NESFB identifier');
   }
   if (/(?<!STATE\s+)(?<!UNION\s+)(?<!CENTRAL\s+)(?<!RESERVE\s+)(?<!UNITED\s+)BANK\s+OF\s+INDIA|BKID0\d{6}|STAR\s+CONNECT|BOI\s+MOBILE|BOI\s+STAR|BANKOFINDIA\.CO\.IN/.test(metaText)) {
     scores.BOI += 6;
+    reasons.BOI.push('Header/footer matched Bank of India / BKID IFSC / Star Connect');
   }
   if (/HDFC\s+BANK|HDFC0\d{6}|HDFCBANK\.COM|WITHDRAWAL\s+AMT\.?.*DEPOSIT\s+AMT\.?.*CLOSING\s+BALANCE/.test(metaText)) {
     scores.HDFC += 6;
+    reasons.HDFC.push('Header/footer matched HDFC Bank / HDFC IFSC / column signature');
   }
   if (/STATE\s+BANK\s+OF\s+INDIA|SBIN0\d{6}|ONLINESBI|TXN\s+DATE.*VALUE\s+DATE.*DESCRIPTION.*REF\s+NO/.test(metaText)) {
     scores.SBI += 6;
+    reasons.SBI.push('Header/footer matched State Bank of India / SBIN IFSC / column signature');
   }
   if (/ICICI\s+BANK|ICIC0\d{6}|ICICIBANK\.COM|S\.?\s*NO\.?.*VALUE\s+DATE.*TRANSACTION\s+DATE.*TRANSACTION\s+REMARKS/.test(metaText)) {
     scores.ICICI += 6;
+    reasons.ICICI.push('Header/footer matched ICICI Bank / ICIC IFSC / column signature');
   }
-  if (/AXIS\s+BANK|UTIB0\d{6}|AXISBANK\.COM|TRAN\s+DATE.*CHQ\s*NO.*PARTICULARS.*INIT\.?\s*BR/.test(metaText)) {
+  if (/AXIS\s+BANK|UTIB0\d{6}|AXISBANK\.COM|TRAN\s+DATE.*CHQ\s*NO.*PARTICULARS.*(?:INIT\.?\s*BR|BRANCH\s+NAME)|TRAN\s+DATE.*PARTICULARS.*DR\|CR/.test(metaText)) {
     scores.AXIS += 6;
+    reasons.AXIS.push('Header/footer matched Axis Bank / UTIB IFSC / column signature');
   }
   if (/KOTAK\s+MAHINDRA|KKBK0\d{6}|KOTAK\.COM|WITHDRAWAL\s*\(DR\)\s*\/\s*DEPOSIT\s*\(CR\)/.test(metaText)) {
     scores.KOTAK += 6;
+    reasons.KOTAK.push('Header/footer matched Kotak Mahindra Bank / KKBK IFSC / column signature');
   }
   if (/PUNJAB\s+NATIONAL\s+BANK|PUNB0\d{6}|PNBINDIA|INSTRUMENT\s+ID.*PARTICULARS/.test(metaText)) {
     scores.PNB += 6;
+    reasons.PNB.push('Header/footer matched Punjab National Bank / PUNB IFSC');
   }
 
   // Structural Slice Bank signature: lines like "01 Sep '26 ... ₹..." or "-₹2,000 ₹9.12"
   const sliceLineMatches = lines.slice(0, 120).filter((l) => SLICE_SIGNATURE_LINE_REGEX.test(l.text.trim())).length;
   if (sliceLineMatches >= 2) {
     scores.SLICE += 6;
+    reasons.SLICE.push(`Matched ${sliceLineMatches} Slice signed-₹ apostrophe-date rows`);
   } else if (sliceLineMatches === 1) {
     scores.SLICE += 3;
+    reasons.SLICE.push('Matched Slice signed-₹ apostrophe-date row signature');
   }
 
   // Secondary softer signals (still strictly in metadata/headers, never transaction rows)
-  if (/\bSLICE\b/.test(metaText)) scores.SLICE += 2;
-  if (/\bBOI\b/.test(metaText)) scores.BOI += 2;
-  if (/\bHDFC\b/.test(metaText)) scores.HDFC += 1;
-  if (/\bSBI\b/.test(metaText)) scores.SBI += 1;
-  if (/\bICICI\b/.test(metaText)) scores.ICICI += 1;
-  if (/\bAXIS\b/.test(metaText)) scores.AXIS += 1;
-  if (/\bKOTAK\b/.test(metaText)) scores.KOTAK += 1;
-  if (/\bPNB\b/.test(metaText)) scores.PNB += 1;
+  if (/\bSLICE\b/.test(metaText)) {
+    scores.SLICE += 2;
+    if (reasons.SLICE.length === 0) reasons.SLICE.push('Header metadata contained SLICE');
+  }
+  if (/\bBOI\b/.test(metaText)) {
+    scores.BOI += 2;
+    if (reasons.BOI.length === 0) reasons.BOI.push('Header metadata contained BOI');
+  }
+  if (/\bHDFC\b/.test(metaText)) {
+    scores.HDFC += 1;
+    if (reasons.HDFC.length === 0) reasons.HDFC.push('Header metadata mentioned HDFC');
+  }
+  if (/\bSBI\b/.test(metaText)) {
+    scores.SBI += 1;
+    if (reasons.SBI.length === 0) reasons.SBI.push('Header metadata mentioned SBI');
+  }
+  if (/\bICICI\b/.test(metaText)) {
+    scores.ICICI += 1;
+    if (reasons.ICICI.length === 0) reasons.ICICI.push('Header metadata mentioned ICICI');
+  }
+  if (/\bAXIS\b/.test(metaText)) {
+    scores.AXIS += 1;
+    if (reasons.AXIS.length === 0) reasons.AXIS.push('Header metadata mentioned AXIS');
+  }
+  if (/\bKOTAK\b/.test(metaText)) {
+    scores.KOTAK += 1;
+    if (reasons.KOTAK.length === 0) reasons.KOTAK.push('Header metadata mentioned KOTAK');
+  }
+  if (/\bPNB\b/.test(metaText)) {
+    scores.PNB += 1;
+    if (reasons.PNB.length === 0) reasons.PNB.push('Header metadata mentioned PNB');
+  }
 
   let bestBank: BankCode = 'GENERIC';
   let bestScore = 0;
@@ -546,15 +598,65 @@ export function detectBankFromPdfLines(
     }
   }
 
+  if (forceBankStrategy && hint && BANK_STRATEGIES[hint]) {
+    const hasStrongConflict = bestBank !== 'GENERIC' && bestScore >= 4 && bestBank !== hint;
+    const mismatchWarning = hasStrongConflict
+      ? `Selected bank strategy (${hint}) conflicts with detected statement header (${bestBank}: ${
+          reasons[bestBank][0] || 'header signature'
+        }). Verify Debit/Credit mapping or switch to Auto-Detect / Manual Column Mapping.`
+      : undefined;
+    return {
+      strategy: BANK_STRATEGIES[hint],
+      detectedBank: hint,
+      confidence: hasStrongConflict ? 'low' : 'high',
+      reason: hasStrongConflict
+        ? `Manual override (${hint}) — document header strongly matched ${bestBank}`
+        : `Manual bank strategy selected (${hint})`,
+      mismatchWarning,
+    };
+  }
+
+  if (bestScore >= 6) {
+    return {
+      strategy: BANK_STRATEGIES[bestBank],
+      detectedBank: bestBank,
+      confidence: 'high',
+      reason: reasons[bestBank].join('; ') || `Matched ${bestBank} statement signature`,
+    };
+  }
+
   if (bestScore >= 2) {
-    return BANK_STRATEGIES[bestBank];
+    return {
+      strategy: BANK_STRATEGIES[bestBank],
+      detectedBank: bestBank,
+      confidence: 'medium',
+      reason: reasons[bestBank].join('; ') || `Soft header match for ${bestBank}`,
+    };
   }
 
   if (hint && hint !== 'GENERIC' && BANK_STRATEGIES[hint]) {
-    return BANK_STRATEGIES[hint];
+    return {
+      strategy: BANK_STRATEGIES[hint],
+      detectedBank: hint,
+      confidence: 'medium',
+      reason: `Used filename/account bank hint (${hint}); no bank brand found in PDF header`,
+    };
   }
 
-  return BANK_STRATEGIES.GENERIC;
+  return {
+    strategy: BANK_STRATEGIES.GENERIC,
+    detectedBank: 'GENERIC',
+    confidence: 'low',
+    reason: 'Unknown bank layout — using Generic Multi-Layout parser (use Visual Debugger or Manual Column Mapping if rows need adjustment)',
+  };
+}
+
+export function detectBankFromPdfLines(
+  lines: PdfPositionedLine[],
+  hint?: BankCode,
+  forceBankStrategy = false
+): BankPdfStrategy {
+  return detectBankWithEvidence(lines, hint, forceBankStrategy).strategy;
 }
 
 // Matches EITHER:
@@ -681,7 +783,7 @@ function classifyColumnHeaderItem(
   ) {
     return 'ref';
   }
-  if (/(init\.?\s*br|branch\s*code|sol\s*id|^branch$)/.test(t)) return 'trailing';
+  if (/(init\.?\s*br|branch\s*code|branch\s*name|sol\s*id|^branch$)/.test(t)) return 'trailing';
 
   if (isCombinedTypeHeaderText(t)) {
     if (/(withdrawal|deposit|amount|amt)/.test(t)) return 'amount';
@@ -977,15 +1079,16 @@ function isPdfMetadataOrFooterLine(clean: string): boolean {
 }
 
 function isSummaryOrBalanceMarkerLine(clean: string): boolean {
-  return /^(opening\s+bal(?:ance)?|closing\s+bal(?:ance)?|balance\s+b\/f|balance\s+c\/f|brought\s+forward|carried\s+forward|b\/f\b|c\/f\b|op\.?\s*bal|cl\.?\s*bal|statement\s+summary|total\s*(debit|credit|withdrawal|deposit|amount|dr|cr)?s?\b|dr\s+count|cr\s+count|grand\s+total|summary\s+of\s+account)/i.test(
+  return /^(opening\s+bal(?:ance)?|closing\s+bal(?:ance)?|(?:effective\s+)?available\s+bal(?:ance)?|avail\.?\s*bal(?:ance)?|ledger\s+bal(?:ance)?|mod\s+bal(?:ance)?|uncleared\s+bal(?:ance)?|lien\s+(?:amt|amount|bal(?:ance)?)|hold\s+bal(?:ance)?|average\s+quarterly\s+bal(?:ance)?|aqb\b|net\s+bal(?:ance)?|total\s+bal(?:ance)?|balance\s+b\/f|balance\s+c\/f|brought\s+forward|carried\s+forward|b\/f\b|c\/f\b|op\.?\s*bal|cl\.?\s*bal|statement\s+summary|summary\s+of\s+(?:account|balances)|transaction\s+total|total\s*(debit|credit|withdrawal|deposit|amount|dr|cr)?s?\b|dr\s+count|cr\s+count|grand\s+total)/i.test(
     clean
   );
 }
 
 /**
  * Extracts Opening Balance and printed Closing Balance across all pages,
- * including HDFC's 2-line tabular Statement Summary block and BOI's per-page
- * Carried Forward / Brought Forward lines (never confusing intermediate C/F with final closing balance).
+ * including HDFC's 2-line tabular Statement Summary block, Available/Ledger summary rows,
+ * and BOI's per-page Carried Forward / Brought Forward lines (never confusing intermediate
+ * C/F with final closing balance or importing balance summaries as transactions).
  */
 function extractSummaryBalances(
   lines: PdfPositionedLine[],
@@ -994,14 +1097,26 @@ function extractSummaryBalances(
   openingBalance?: number;
   closingBalance?: number;
   summaryLineIndices: Set<number>;
+  summaryLineReasons: Map<number, { category: SkippedRowCategory; reason: string }>;
 } {
   let openingBalance: number | undefined;
   let closingBalance: number | undefined;
   const summaryLineIndices = new Set<number>();
+  const summaryLineReasons = new Map<number, { category: SkippedRowCategory; reason: string }>();
+
+  const markSummary = (idx: number, category: SkippedRowCategory, reason: string) => {
+    summaryLineIndices.add(idx);
+    summaryLineReasons.set(idx, { category, reason });
+  };
 
   for (let i = 0; i < lines.length; i++) {
     const clean = lines[i].text.replace(/\s+/g, ' ').trim();
     const lower = clean.toLowerCase();
+
+    // Never treat real fee/charge lines (e.g. "Minimum Balance Charge") as summary markers
+    if (/\b(charge|charges|fee|fees|penalty|gst|fine|non[\s-]*maintenance)\b/i.test(clean)) {
+      continue;
+    }
 
     // Case 1: HDFC-style 2-line summary table
     if (
@@ -1010,10 +1125,10 @@ function extractSummaryBalances(
       extractAmountMatchesFromText(clean).length === 0 &&
       i + 1 < lines.length
     ) {
-      summaryLineIndices.add(i);
+      markSummary(i, 'summary', 'Statement summary header row');
       const nextAmounts = extractAmountMatchesFromText(lines[i + 1].text);
       if (nextAmounts.length >= 2) {
-        summaryLineIndices.add(i + 1);
+        markSummary(i + 1, 'summary', 'Statement summary balance figures');
         if (openingBalance === undefined) openingBalance = nextAmounts[0].val;
         closingBalance = nextAmounts[nextAmounts.length - 1].val;
       }
@@ -1025,16 +1140,17 @@ function extractSummaryBalances(
       /(?:^|\b)(opening\s+bal(?:ance)?|balance\s+b\/f|brought\s+forward|op\.?\s*bal)(?:\b|:)/i.test(
         clean
       ) &&
-      !/(closing\s+bal)/i.test(clean)
+      !/(closing\s+bal)/i.test(clean) &&
+      !/\b(UPI|NEFT|IMPS|RTGS|POS|ATM|ATW)\b/i.test(clean)
     ) {
       const amounts = extractAmountMatchesFromText(clean);
       if (amounts.length > 0) {
         const tok = amounts[amounts.length - 1];
         const signed = tok.isDr || tok.isNegative ? -tok.val : tok.val;
         if (openingBalance === undefined) openingBalance = signed;
-        summaryLineIndices.add(i);
+        markSummary(i, 'opening_balance', 'Opening / brought-forward balance excluded from transactions');
       } else if (isSummaryOrBalanceMarkerLine(clean)) {
-        summaryLineIndices.add(i);
+        markSummary(i, 'opening_balance', 'Opening balance label row');
       }
       continue;
     }
@@ -1044,7 +1160,8 @@ function extractSummaryBalances(
       /(?:^|\b)(closing\s+bal(?:ance)?|balance\s+c\/f|carried\s+forward|cl\.?\s*bal)(?:\b|:)/i.test(
         clean
       ) &&
-      !/(opening\s+bal)/i.test(clean)
+      !/(opening\s+bal)/i.test(clean) &&
+      !/\b(UPI|NEFT|IMPS|RTGS|POS|ATM|ATW)\b/i.test(clean)
     ) {
       const amounts = extractAmountMatchesFromText(clean);
       const isExplicitClosing = /closing\s+bal|cl\.?\s*bal/i.test(clean);
@@ -1056,19 +1173,40 @@ function extractSummaryBalances(
         if (isExplicitClosing || isLastPage) {
           closingBalance = signed;
         }
-        summaryLineIndices.add(i);
+        markSummary(
+          i,
+          isExplicitClosing ? 'closing_balance' : 'carried_forward',
+          isExplicitClosing
+            ? 'Closing balance summary excluded from transactions'
+            : 'Carried-forward page subtotal excluded from transactions'
+        );
       } else if (isSummaryOrBalanceMarkerLine(clean)) {
-        summaryLineIndices.add(i);
+        markSummary(
+          i,
+          isExplicitClosing ? 'closing_balance' : 'carried_forward',
+          isExplicitClosing ? 'Closing balance label row' : 'Carried-forward label row'
+        );
       }
       continue;
     }
 
+    // Case 4: Available / Effective / Ledger / MOD / Uncleared Balance rows (never transactions)
+    if (
+      /(?:^|\b)((?:effective\s+)?available\s+bal(?:ance)?|avail\.?\s*bal(?:ance)?|ledger\s+bal(?:ance)?|mod\s+bal(?:ance)?|uncleared\s+bal(?:ance)?|lien\s+(?:amt|amount|bal(?:ance)?)|hold\s+bal(?:ance)?|average\s+quarterly\s+bal(?:ance)?)(?:\b|:)/i.test(
+        clean
+      ) &&
+      !/\b(UPI|NEFT|IMPS|RTGS|POS|ATM|ATW)\b/i.test(clean)
+    ) {
+      markSummary(i, 'available_balance', 'Available/ledger balance figure excluded from transactions');
+      continue;
+    }
+
     if (isSummaryOrBalanceMarkerLine(clean)) {
-      summaryLineIndices.add(i);
+      markSummary(i, 'summary', 'Statement summary or total row excluded from transactions');
     }
   }
 
-  return { openingBalance, closingBalance, summaryLineIndices };
+  return { openingBalance, closingBalance, summaryLineIndices, summaryLineReasons };
 }
 
 interface RowStartMatch {
@@ -1467,14 +1605,14 @@ function extractValueDateFromLine(
 function detectExplicitNarrationDirection(text: string): 'debit' | 'credit' | null {
   const u = text.toUpperCase();
   if (
-    /\b(BY\s+TRANSFER|BY\s+CASH|NEFT\s+CR|NEFT\/CR|IMPS\s+CR|IMPS\/CR|RTGS\s+CR|RTGS\/CR|UPI\/CR|UPI-CR|UPI-CREDIT|UPIIN|CREDIT|SALARY|REFUND|INT\.PD|INTEREST\s*CR\.?|INTEREST\s+PAID|SB\s+INT|DIVIDEND|DEPOSIT|CASHBACK|REVERSAL|BY\s+CLG|OW\s+CLG)\b/.test(
+    /\b(BY\s+TRANSFER|BY\s+TRF|BY\s+CASH|BY\s+NEFT|BY\s+IMPS|BY\s+RTGS|BY\s+UPI|NEFT\s+CR|NEFT\/CR|IMPS\s+CR|IMPS\/CR|RTGS\s+CR|RTGS\/CR|UPI\/CR|UPI-CR|UPI-CREDIT|UPIIN|CREDIT|SALARY|REFUND|INT\.PD|INTEREST\s*CR\.?|INTEREST\s+PAID|SB\s+INT|DIVIDEND|DEPOSIT|CASHBACK|REVERSAL|BY\s+CLG|OW\s+CLG)\b/.test(
       u
     )
   ) {
     return 'credit';
   }
   if (
-    /\b(TO\s+TRANSFER|TO\s+CASH|UPI\/DR|UPI-DR|UPI-DEBIT|UPIOUT|NEFT\s+DR|NEFT\/DR|IMPS\s+DR|IMPS\/DR|RTGS\s+DR|RTGS\/DR|WITHDRAWAL|WDL|ATM|ATW|NWD|POS|ECOM|CARD|ACH\s+D|NACH\s+DR|DEBIT|CHARGES|FEE|PENALTY|EMI|BILL\s*PAY|TO\s+CLG|IW\s+CLG)\b/.test(
+    /\b(TO\s+TRANSFER|TO\s+TRF|TO\s+CASH|TO\s+NEFT|TO\s+IMPS|TO\s+RTGS|TO\s+UPI|UPI\/DR|UPI-DR|UPI-DEBIT|UPIOUT|NEFT\s+DR|NEFT\/DR|IMPS\s+DR|IMPS\/DR|RTGS\s+DR|RTGS\/DR|WITHDRAWAL|WDL|ATM|ATW|NWD|POS|ECOM|CARD|ACH\s+D|NACH\s+DR|DEBIT|CHARGES|FEE|PENALTY|EMI|BILL\s*PAY|TO\s+CLG|IW\s+CLG)\b/.test(
       u
     )
   ) {
@@ -1730,19 +1868,41 @@ export function parsePdfStatementWithStrategies(params: {
     (lines.length > 0 ? Math.max(...lines.map((l) => l.pageNum)) : 0);
   const pagesProcessed = params.pagesProcessed ?? distinctPages.size;
 
-  const strategy = detectBankFromPdfLines(lines, bankHint, forceBankStrategy);
+  const bankDetection = detectBankWithEvidence(lines, bankHint, forceBankStrategy);
+  const strategy = bankDetection.strategy;
   const { byPage, primary, headerLineIndexSet } = detectPerPageColumnGeometry(lines);
   const {
     openingBalance,
     closingBalance: printedClosingBalance,
     summaryLineIndices,
+    summaryLineReasons,
   } = extractSummaryBalances(lines, totalPages);
 
   const grouped: GroupedPdfRecord[] = [];
   const unrecognizedRows: UnrecognizedRow[] = [];
+  const skippedRowDetails: SkippedRowDetail[] = [];
+  const skippedReasonCounts: Record<string, number> = {};
   const parsingErrors: string[] = [];
   let skippedRows = 0;
   let pendingPreDateNarration: string[] = [];
+
+  const recordSkipped = (
+    pageNum: number | undefined,
+    rowIndex: number,
+    rawText: string,
+    category: SkippedRowCategory,
+    reason: string
+  ) => {
+    skippedRows++;
+    skippedReasonCounts[reason] = (skippedReasonCounts[reason] || 0) + 1;
+    if (skippedRowDetails.length < 300) {
+      skippedRowDetails.push({ pageNum, rowIndex, rawText, category, reason });
+    }
+  };
+
+  if (bankDetection.mismatchWarning) {
+    parsingErrors.push(bankDetection.mismatchWarning);
+  }
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -1755,7 +1915,28 @@ export function parsePdfStatementWithStrategies(params: {
       summaryLineIndices.has(i) ||
       isPdfMetadataOrFooterLine(clean)
     ) {
-      skippedRows++;
+      if (headerLineIndexSet.has(i)) {
+        recordSkipped(line.pageNum, i + 1, clean, 'header', 'Detected table column header row');
+      } else if (summaryLineIndices.has(i)) {
+        const info = summaryLineReasons.get(i);
+        recordSkipped(
+          line.pageNum,
+          i + 1,
+          clean,
+          info?.category ?? 'summary',
+          info?.reason ?? 'Statement summary or balance marker row'
+        );
+      } else if (/^[\s*\-=_.,:;|/\\~]+$/.test(clean)) {
+        recordSkipped(line.pageNum, i + 1, clean, 'separator', 'Visual separator / border line');
+      } else {
+        recordSkipped(
+          line.pageNum,
+          i + 1,
+          clean,
+          'footer_metadata',
+          'Bank statement header, account metadata, or page footer'
+        );
+      }
       if (pendingPreDateNarration.length > 0 && grouped.length > 0) {
         grouped[grouped.length - 1].narrationParts.push(...pendingPreDateNarration);
         pendingPreDateNarration = [];
@@ -1914,7 +2095,13 @@ export function parsePdfStatementWithStrategies(params: {
           const { narrationBox: contBox } = extractLineDateAndNarrationBoxes(line, pageGeom, false);
           if (contBox) current.narrationBoxes.push(contBox);
         } else {
-          skippedRows++;
+          recordSkipped(
+            line.pageNum,
+            i + 1,
+            clean,
+            'footer_metadata',
+            'Statement footnote or customer-service disclaimer'
+          );
         }
         continue;
       }
@@ -1943,7 +2130,13 @@ export function parsePdfStatementWithStrategies(params: {
           : 'Contains monetary value outside any detected transaction row',
       });
     } else {
-      skippedRows++;
+      recordSkipped(
+        line.pageNum,
+        i + 1,
+        clean,
+        'footer_metadata',
+        'Preamble or non-transaction text before first statement row'
+      );
     }
   }
 
@@ -2508,6 +2701,45 @@ export function parsePdfStatementWithStrategies(params: {
     );
   }
 
+  const uncertainRowCount = reconciledRows.filter(
+    (r) =>
+      !isNonTransactionRole(r.rowRole) &&
+      (r.needsManualReview || r.isUncertainOcr || r.reconciliation?.status === 'mismatch')
+  ).length;
+  const activeForConf = reconciledRows.filter((r) => !isNonTransactionRole(r.rowRole));
+  const parsingConfidence =
+    activeForConf.length > 0
+      ? Math.round(
+          activeForConf.reduce((sum, r) => sum + (r.extractionConfidence ?? 80), 0) /
+            activeForConf.length
+        )
+      : 0;
+
+  const statementFormat =
+    primary.amountMode === 'separate'
+      ? primary.balanceX !== undefined
+        ? 'Separate Debit / Credit + Running Balance'
+        : 'Separate Debit / Credit (No Balance Column)'
+      : primary.amountMode === 'combined'
+        ? primary.typeX !== undefined
+          ? 'Combined Amount + Dr/Cr Indicator + Balance'
+          : 'Combined Signed Amount + Balance'
+        : strategy.signedCurrencyAmountMode
+          ? 'Signed ₹ Amount + Running Balance'
+          : 'Unstructured / Generic Layout';
+
+  if (
+    strategy.bankCode === 'GENERIC' &&
+    primary.headerLineIndices.length === 0 &&
+    (unrecognizedRows.length > 0 ||
+      balanceReconciliation.status === 'mismatch' ||
+      uncertainRowCount > 0)
+  ) {
+    parsingErrors.push(
+      'Unknown PDF table header layout — open Visual PDF Debugger or Manual Column Mapping to verify column boundaries.'
+    );
+  }
+
   // Strictly consistent diagnostic counters:
   // totalRowsDetected === successfullyParsed + unrecognizedRows.length
   // successfullyParsed === validCount + invalidCount (plus any non-transaction marker rows)
@@ -2515,6 +2747,10 @@ export function parsePdfStatementWithStrategies(params: {
     fileType: 'pdf',
     detectedBank: strategy.bankCode,
     strategyUsed: forceBankStrategy ? `${strategy.name} (Manual Override)` : strategy.name,
+    statementFormat,
+    bankDetectionConfidence: bankDetection.confidence,
+    bankDetectionReason: bankDetection.reason,
+    strategyMismatchWarning: bankDetection.mismatchWarning,
     extractionMethod,
     totalPages,
     pagesProcessed,
@@ -2523,10 +2759,16 @@ export function parsePdfStatementWithStrategies(params: {
     successfullyParsed: reconciledRows.length,
     validCount,
     invalidCount,
+    uncertainRowCount,
     skippedRows,
+    skippedRowDetails,
+    skippedReasonCounts,
     duplicateCount,
+    parsingConfidence,
     ocrPagesProcessed,
     ocrAverageConfidence,
+    ocrStatus:
+      extractionMethod === 'ocr' || extractionMethod === 'hybrid_ocr' ? 'succeeded' : 'not_needed',
     parsingErrors,
     unrecognizedRows,
     balanceReconciliation,
@@ -2551,5 +2793,166 @@ export function parsePdfStatementWithStrategies(params: {
     positionedLines: lines,
     visualColumns,
     perPageGeometry,
+  };
+}
+
+export interface OcrFallbackEvaluationResult {
+  status: 'succeeded' | 'blank_output' | 'failed';
+  parsed: PdfParseDetailedResult;
+  warning: string;
+  preservedDigitalDiagnostics: boolean;
+}
+
+/**
+ * Pure, deterministic OCR fallback evaluator used by browser OCR and automated regression tests.
+ * Rules:
+ * 1. Never treat blank OCR output as a valid empty statement.
+ * 2. If OCR fails or produces blank output on a hybrid PDF, preserve the original digital-text
+ *    rows and diagnostics while attaching clear error context and recovery guidance.
+ * 3. When OCR succeeds, combine digital-text pages + OCR pages cleanly without overwriting digital pages.
+ */
+export function evaluateOcrFallbackResult(params: {
+  digitalBaseline?: PdfParseDetailedResult;
+  digitalLines: PdfPositionedLine[];
+  ocrLines: PdfPositionedLine[];
+  ocrPagesProcessed: number;
+  ocrAverageConfidence?: number;
+  ocrError?: string;
+  totalPages: number;
+  accountId: string;
+  existingHashes: Set<string>;
+  bankHint?: BankCode;
+  forceBankStrategy?: boolean;
+}): OcrFallbackEvaluationResult {
+  const {
+    digitalBaseline,
+    digitalLines,
+    ocrLines,
+    ocrPagesProcessed,
+    ocrAverageConfidence,
+    ocrError,
+    totalPages,
+    accountId,
+    existingHashes,
+    bankHint,
+    forceBankStrategy,
+  } = params;
+
+  const usableOcrLines = ocrLines.filter((l) => isUsableOcrLine(normalizeOcrLineText(l.text), l.ocrConfidence));
+
+  const buildPreservedFailure = (
+    status: 'blank_output' | 'failed',
+    errorMessage: string,
+    recoveryWarning: string
+  ): OcrFallbackEvaluationResult => {
+    if (digitalBaseline) {
+      const preservedDiag: ExtractionDiagnostics = {
+        ...digitalBaseline.diagnostics,
+        ocrPagesProcessed,
+        ocrAverageConfidence,
+        ocrStatus: status,
+        ocrFallbackError: errorMessage,
+        parsingErrors: [
+          ...digitalBaseline.diagnostics.parsingErrors,
+          recoveryWarning,
+        ],
+      };
+      return {
+        status,
+        parsed: {
+          ...digitalBaseline,
+          diagnostics: preservedDiag,
+        },
+        warning: recoveryWarning,
+        preservedDigitalDiagnostics: true,
+      };
+    }
+
+    const emptyParsed = parsePdfStatementWithStrategies({
+      lines: digitalLines,
+      accountId,
+      existingHashes,
+      bankHint,
+      forceBankStrategy,
+      pageCount: totalPages,
+      pagesProcessed: totalPages,
+      extractionMethod: digitalLines.length > 0 ? 'hybrid_ocr' : 'ocr',
+      ocrPagesProcessed,
+      ocrAverageConfidence,
+    });
+    emptyParsed.diagnostics.ocrStatus = status;
+    emptyParsed.diagnostics.ocrFallbackError = errorMessage;
+    emptyParsed.diagnostics.parsingErrors = [
+      ...emptyParsed.diagnostics.parsingErrors.filter(
+        (e) => e !== 'No valid transaction rows could be extracted from this PDF statement.'
+      ),
+      recoveryWarning,
+    ];
+    return {
+      status,
+      parsed: emptyParsed,
+      warning: recoveryWarning,
+      preservedDigitalDiagnostics: digitalLines.length > 0,
+    };
+  };
+
+  if (ocrError) {
+    const recoveryWarning =
+      digitalBaseline && digitalBaseline.rows.length > 0
+        ? `Local OCR failed (${ocrError}). Preserved ${digitalBaseline.rows.length} digitally extracted row${
+            digitalBaseline.rows.length === 1 ? '' : 's'
+          } and original diagnostics. Recovery: retry OCR, export CSV/Excel from your bank portal, or inspect in Visual PDF Debugger.`
+        : `Local OCR failed (${ocrError}). Original PDF extraction diagnostics were preserved. Recovery: retry OCR, download a digital PDF/CSV/Excel statement from your bank portal, or open Visual PDF Debugger.`;
+    return buildPreservedFailure('failed', ocrError, recoveryWarning);
+  }
+
+  if (usableOcrLines.length === 0) {
+    const blankReason = `Local OCR returned blank/unreadable text across ${ocrPagesProcessed || totalPages} scanned page${
+      (ocrPagesProcessed || totalPages) === 1 ? '' : 's'
+    } — blank OCR output is never treated as a valid empty statement.`;
+    const recoveryWarning =
+      digitalBaseline && digitalBaseline.rows.length > 0
+        ? `${blankReason} Preserved ${digitalBaseline.rows.length} digitally extracted row${
+            digitalBaseline.rows.length === 1 ? '' : 's'
+          } and original diagnostics. Recovery: export CSV/Excel or upload a higher-resolution statement.`
+        : `${blankReason} Recovery: download the digital statement (PDF, CSV, or Excel) from netbanking/mobile app, or rescan at >=300 DPI.`;
+    return buildPreservedFailure('blank_output', blankReason, recoveryWarning);
+  }
+
+  const combinedLines = [...digitalLines, ...usableOcrLines].sort(
+    (a, b) => a.pageNum - b.pageNum || b.y - a.y
+  );
+  const extractionMethod: 'hybrid_ocr' | 'ocr' = digitalLines.length > 0 ? 'hybrid_ocr' : 'ocr';
+
+  const parsed = parsePdfStatementWithStrategies({
+    lines: combinedLines,
+    accountId,
+    existingHashes,
+    bankHint,
+    forceBankStrategy,
+    pageCount: totalPages,
+    pagesProcessed: totalPages,
+    extractionMethod,
+    ocrPagesProcessed,
+    ocrAverageConfidence,
+  });
+  parsed.diagnostics.ocrStatus = 'succeeded';
+
+  const warning =
+    parsed.rows.length > 0
+      ? `Local ${extractionMethod === 'hybrid_ocr' ? 'Hybrid OCR' : 'OCR'} extracted ${
+          parsed.rows.length
+        } row${parsed.rows.length === 1 ? '' : 's'} across ${ocrPagesProcessed} scanned page${
+          ocrPagesProcessed === 1 ? '' : 's'
+        }${ocrAverageConfidence !== undefined ? ` (avg confidence ${ocrAverageConfidence}%)` : ''}. Please verify flagged rows before importing.`
+      : `Local OCR read ${usableOcrLines.length} text line${
+          usableOcrLines.length === 1 ? '' : 's'
+        }, but no structured transaction rows matched. Open Visual PDF Debugger, Raw Text Debug, or upload CSV/Excel instead.`;
+
+  return {
+    status: 'succeeded',
+    parsed,
+    warning,
+    preservedDigitalDiagnostics: digitalLines.length > 0,
   };
 }

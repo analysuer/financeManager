@@ -55,13 +55,13 @@ import {
   type RawTabularData,
 } from '../lib/parser/statementParser';
 import { computeDedupeHash, parseNarration } from '../lib/parser/narrationParser';
-import { evaluateRulesForTransaction } from '../lib/engine/categorizationEngine';
+import {
+  classifyAndCategorizeTransaction,
+  evaluateRulesForTransaction,
+} from '../lib/engine/categorizationEngine';
 import { doesTransactionMatchEntity } from '../lib/engine/entityEngine';
 import { detectInternalTransfers } from '../lib/engine/transferDetector';
-import {
-  FINANCIAL_CLASSIFICATIONS,
-  inferTransactionClassification,
-} from '../lib/engine/accountingEngine';
+import { FINANCIAL_CLASSIFICATIONS } from '../lib/engine/accountingEngine';
 import { downloadBlob, formatINR, generateId } from '../lib/utils';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
 import { Button } from '../components/ui/button';
@@ -70,14 +70,26 @@ import { PdfDebugPanel } from '../components/PdfDebugPanel';
 import { PdfManualColumnMapper } from '../components/PdfManualColumnMapper';
 import { VisualPdfDebugger } from '../components/VisualPdfDebugger';
 import { BulkStatementImporter } from '../components/BulkStatementImporter';
+import { StatementValidationAudit } from '../components/StatementValidationAudit';
+import type {
+  LoanRecord,
+  LoanRepayment,
+  TransactionFilterState,
+} from '../types/finance';
 
 interface ImportPageProps {
   accounts: BankAccount[];
+  transactions?: Transaction[];
   categories: Category[];
   rules: CategorizationRule[];
   entities: Entity[];
+  loans?: LoanRecord[];
+  loanRepayments?: LoanRepayment[];
   isDemoMode: boolean;
+  initialMode?: 'bulk' | 'audit' | 'single' | null;
+  onConsumedInitialMode?: () => void;
   onNavigate: (page: NavPage) => void;
+  onDrillDown?: (partialFilter: Partial<TransactionFilterState>) => void;
 }
 
 type BankSelection = 'AUTO' | BankCode | `CUSTOM:${string}`;
@@ -117,11 +129,17 @@ function guessBankFromFilename(fileName: string): BankCode | undefined {
 
 export function ImportPage({
   accounts,
+  transactions = [],
   categories,
   rules,
   entities,
+  loans = [],
+  loanRepayments = [],
   isDemoMode,
+  initialMode,
+  onConsumedInitialMode,
   onNavigate,
+  onDrillDown,
 }: ImportPageProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -130,7 +148,16 @@ export function ImportPage({
     [accounts]
   );
 
-  const [importMode, setImportMode] = useState<'bulk' | 'single'>('bulk');
+  const [importMode, setImportMode] = useState<'bulk' | 'audit' | 'single'>(
+    initialMode || 'bulk'
+  );
+
+  useEffect(() => {
+    if (initialMode) {
+      setImportMode(initialMode);
+      onConsumedInitialMode?.();
+    }
+  }, [initialMode, onConsumedInitialMode]);
   const [pendingBulkFiles, setPendingBulkFiles] = useState<File[]>([]);
   const [step, setStep] = useState<'upload' | 'map' | 'preview' | 'done'>('upload');
   const [file, setFile] = useState<File | null>(null);
@@ -657,10 +684,17 @@ export function ImportPage({
       );
       setPdfResult(res);
       setExtractionDiagnostics(res.diagnostics);
+      const ocrFailedOrBlank =
+        res.diagnostics.ocrStatus === 'failed' || res.diagnostics.ocrStatus === 'blank_output';
       if (res.parsedRows.length > 0) {
         setPreviewRows(enrichPreviewWithRules(res.parsedRows));
         setStep('preview');
-        if (res.diagnostics.validCount > 0) {
+        if (ocrFailedOrBlank) {
+          toast.error(
+            res.warning ||
+              'Local OCR did not extract usable text; preserved previously extracted digital rows.'
+          );
+        } else if (res.diagnostics.validCount > 0) {
           toast.success(
             `Local OCR extracted ${res.diagnostics.validCount} valid row${
               res.diagnostics.validCount === 1 ? '' : 's'
@@ -671,6 +705,8 @@ export function ImportPage({
             'Local OCR found candidate rows, but all require manual review to fix validation issues.'
           );
         }
+      } else if (ocrFailedOrBlank) {
+        toast.error(res.warning || 'Local OCR returned blank output or failed.');
       } else {
         toast.warning(res.warning || 'OCR could not find structured transaction rows.');
       }
@@ -978,6 +1014,7 @@ export function ImportPage({
 
       // Final dedupe verification against IndexedDB for the resolved targetAccountId
       const existingHashes = await getExistingHashesForAccount(workingAccountId);
+      const existingHistoryTxs = await db.transactions.filter((t) => !t.isDemo).toArray();
       const occurrenceCounts = new Map<string, number>();
       const batchId = generateId('batch');
       const nowIso = new Date().toISOString();
@@ -989,7 +1026,16 @@ export function ImportPage({
       let reviewQueued = 0;
       const ruleHitIncrements = new Map<string, number>();
 
-      for (const row of validSelected) {
+      const isDescendingSingle =
+        extractionDiagnostics?.balanceReconciliation?.chronologicalOrder === 'descending';
+      const baseCommitTimeMs = Date.now();
+
+      for (let rowIdx = 0; rowIdx < validSelected.length; rowIdx++) {
+        const row = validSelected[rowIdx];
+        const chronologicalOffsetMs = isDescendingSingle
+          ? validSelected.length - 1 - rowIdx
+          : rowIdx;
+        const rowCreatedAt = new Date(baseCommitTimeMs + chronologicalOffsetMs).toISOString();
         const parsed = parseNarration(row.originalNarration);
         const baseSig = `${row.date}|${row.debit.toFixed(2)}|${row.credit.toFixed(2)}|${
           row.referenceNo || row.originalNarration.toLowerCase()
@@ -1053,7 +1099,7 @@ export function ImportPage({
           dedupeHash,
           importBatchId: batchId,
           isDemo: false,
-          createdAt: nowIso,
+          createdAt: rowCreatedAt,
         };
 
         const matchedEntity = nonDemoEntities.find((ent) => doesTransactionMatchEntity(tx, ent));
@@ -1068,39 +1114,48 @@ export function ImportPage({
         }
 
         // Apply manual classification chosen during import preview/debugger first,
-        // then user-created automatic classification rule, else infer conservatively
-        const matchedRuleObj = row.suggestedRuleId
-          ? liveRules.find((r) => r.id === row.suggestedRuleId)
-          : undefined;
+        // else evaluate unified Phase 2 engine (alias-aware rules, manual history, recurring cadence, calibrated inference)
         if (row.classificationEdited && row.classification) {
           tx.classification = row.classification;
           tx.classificationStatus = 'manual';
           tx.isInternalTransfer = row.classification === 'internal_transfer';
           tx.classificationReason = 'Assigned manually during import review';
-        } else if (matchedRuleObj?.classification) {
-          if (row.categoryConfidence === 'high') {
-            tx.classification = matchedRuleObj.classification;
-            tx.classificationStatus = 'auto';
-            tx.isInternalTransfer = matchedRuleObj.classification === 'internal_transfer';
-            tx.classificationReason = `Matched automatic rule "${matchedRuleObj.name}"`;
-          } else {
-            tx.classification = 'unclassified';
-            tx.classificationStatus = 'review';
-            tx.suggestedClassification = matchedRuleObj.classification;
-            tx.classificationReason = `Suggested by rule "${matchedRuleObj.name}" — please confirm`;
-          }
         } else {
-          const inferredCls = inferTransactionClassification(tx);
-          tx.classification = inferredCls.classification;
-          tx.classificationStatus = inferredCls.classificationStatus;
-          tx.suggestedClassification = inferredCls.suggestedClassification;
-          tx.classificationReason = inferredCls.classificationReason;
+          const decision = classifyAndCategorizeTransaction(tx, {
+            rules: liveRules,
+            entities: nonDemoEntities,
+            historyTxs: existingHistoryTxs,
+          });
+          tx.classification = decision.classification;
+          tx.classificationStatus = decision.classificationStatus;
+          tx.suggestedClassification = decision.suggestedClassification;
+          tx.classificationReason = decision.reason;
+          tx.isInternalTransfer = decision.classification === 'internal_transfer';
+
+          if (tx.categoryConfidence !== 'manual') {
+            if (decision.categoryId) {
+              tx.categoryId = decision.categoryId;
+              tx.categoryConfidence = 'high';
+              tx.confidenceScore = decision.confidenceScore;
+              tx.matchReason = decision.reason;
+              tx.suggestedCategoryId = undefined;
+            } else if (decision.suggestedCategoryId && !tx.categoryId) {
+              tx.suggestedCategoryId = decision.suggestedCategoryId;
+              tx.categoryConfidence = 'review';
+              tx.confidenceScore = decision.confidenceScore;
+              tx.matchReason = decision.reason;
+            }
+          }
+          if (decision.matchedRuleId && !tx.suggestedRuleId) {
+            tx.suggestedRuleId = decision.matchedRuleId;
+          }
         }
 
-        if (row.suggestedRuleId && (tx.categoryConfidence === 'high' || tx.categoryConfidence === 'review')) {
+        const effectiveRuleId = tx.suggestedRuleId || row.suggestedRuleId;
+        if (effectiveRuleId && (tx.categoryConfidence === 'high' || tx.categoryConfidence === 'review' || tx.classificationStatus === 'auto')) {
           ruleHitIncrements.set(
-            row.suggestedRuleId,
-            (ruleHitIncrements.get(row.suggestedRuleId) || 0) + 1
+            effectiveRuleId,
+            (ruleHitIncrements.get(effectiveRuleId) || 0) + 1
           );
         }
 
@@ -1180,6 +1235,55 @@ export function ImportPage({
 
   return (
     <div className="space-y-5">
+      {/* Clean Mode Switcher: Guided Import | Validation & Accuracy Audit | PDF Diagnostics */}
+      <div
+        className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-3"
+        role="tablist"
+        aria-label="Statement import and validation modes"
+      >
+        <div className="inline-flex items-center gap-1 rounded-lg border border-border bg-secondary/40 p-1 text-xs">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={importMode === 'bulk'}
+            onClick={() => setImportMode('bulk')}
+            className={`rounded-md px-3.5 py-1.5 font-medium transition-colors cursor-pointer whitespace-nowrap ${
+              importMode === 'bulk'
+                ? 'bg-card text-foreground shadow-xs'
+                : 'text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            Guided Import
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={importMode === 'audit'}
+            onClick={() => setImportMode('audit')}
+            className={`rounded-md px-3.5 py-1.5 font-medium transition-colors cursor-pointer whitespace-nowrap ${
+              importMode === 'audit'
+                ? 'bg-card text-foreground shadow-xs'
+                : 'text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            Validation &amp; Accuracy Audit
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={importMode === 'single'}
+            onClick={() => setImportMode('single')}
+            className={`rounded-md px-3.5 py-1.5 font-medium transition-colors cursor-pointer whitespace-nowrap ${
+              importMode === 'single'
+                ? 'bg-card text-foreground shadow-xs'
+                : 'text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            PDF Diagnostics
+          </button>
+        </div>
+      </div>
+
       {importMode === 'bulk' ? (
         <BulkStatementImporter
           accounts={accounts}
@@ -1195,6 +1299,18 @@ export function ImportPage({
             void handleFileSelected(pdfFile);
           }}
           onNavigate={onNavigate}
+        />
+      ) : importMode === 'audit' ? (
+        <StatementValidationAudit
+          accounts={accounts}
+          transactions={transactions}
+          categories={categories}
+          rules={rules}
+          entities={entities}
+          loans={loans}
+          loanRepayments={loanRepayments}
+          pdfParserConfigs={savedPdfConfigs}
+          onDrillDown={onDrillDown}
         />
       ) : (
         <>
@@ -1245,7 +1361,7 @@ export function ImportPage({
           <div>
             <div className="font-medium">Demo data will be cleared automatically on import</div>
             <div className="mt-0.5 text-xs opacity-90">
-              BankLens strictly separates demo data from real uploaded statements. Confirming an import removes all sample demo records first so zero mock transactions are ever mixed with your financial data.
+              finTrack strictly separates demo data from real uploaded statements. Confirming an import removes all sample demo records first so zero mock transactions are ever mixed with your financial data.
             </div>
           </div>
         </div>
@@ -2077,27 +2193,41 @@ export function ImportPage({
               <div className="rounded-md border border-border bg-secondary/20">
                 <div className="grid grid-cols-2 divide-x divide-y divide-border text-xs sm:grid-cols-3 lg:grid-cols-7 lg:divide-y-0">
                   <div className="px-3 py-2">
-                    <div className="text-[11px] text-muted-foreground">Strategy</div>
+                    <div className="text-[11px] text-muted-foreground">Strategy &amp; Method</div>
                     <div
                       className="truncate font-medium text-foreground"
-                      title={extractionDiagnostics.strategyUsed}
+                      title={`${extractionDiagnostics.strategyUsed}${
+                        extractionDiagnostics.bankDetectionReason
+                          ? ` — ${extractionDiagnostics.bankDetectionReason}`
+                          : ''
+                      }`}
                     >
-                      {extractionDiagnostics.detectedBank}
-                      {extractionDiagnostics.extractionMethod === 'ocr' ||
-                      extractionDiagnostics.extractionMethod === 'hybrid_ocr'
-                        ? ` · OCR${
+                      {extractionDiagnostics.detectedBank} ·{' '}
+                      {extractionDiagnostics.extractionMethod === 'hybrid_ocr'
+                        ? `Hybrid OCR${
                             extractionDiagnostics.ocrAverageConfidence !== undefined
                               ? ` ${extractionDiagnostics.ocrAverageConfidence}%`
                               : ''
                           }`
-                        : ''}
+                        : extractionDiagnostics.extractionMethod === 'ocr'
+                          ? `OCR${
+                              extractionDiagnostics.ocrAverageConfidence !== undefined
+                                ? ` ${extractionDiagnostics.ocrAverageConfidence}%`
+                                : ''
+                            }`
+                          : extractionDiagnostics.extractionMethod === 'tabular'
+                            ? extractionDiagnostics.fileType.toUpperCase()
+                            : 'Digital Text'}
                     </div>
                   </div>
                   <div className="px-3 py-2">
-                    <div className="text-[11px] text-muted-foreground">Pages / Raw Lines</div>
+                    <div className="text-[11px] text-muted-foreground">Pages / Confidence</div>
                     <div className="font-mono font-semibold tabular-nums text-foreground">
-                      {extractionDiagnostics.pagesProcessed}/{extractionDiagnostics.totalPages}p ·{' '}
-                      {extractionDiagnostics.rawLinesExtracted}L
+                      {extractionDiagnostics.pagesProcessed}/{extractionDiagnostics.totalPages}p
+                      {extractionDiagnostics.parsingConfidence !== undefined &&
+                      extractionDiagnostics.parsingConfidence > 0
+                        ? ` · ${extractionDiagnostics.parsingConfidence}%`
+                        : ` · ${extractionDiagnostics.rawLinesExtracted}L`}
                     </div>
                   </div>
                   <div className="px-3 py-2">
@@ -2108,20 +2238,20 @@ export function ImportPage({
                     </div>
                   </div>
                   <div className="px-3 py-2">
-                    <div className="text-[11px] text-muted-foreground">Valid / Invalid</div>
+                    <div className="text-[11px] text-muted-foreground">Valid / Uncertain</div>
                     <div className="font-mono font-semibold tabular-nums text-foreground">
                       <span className="text-emerald-600 dark:text-emerald-400">
-                        {previewRows.length - previewStats.invalid}
+                        {previewStats.validCount}
                       </span>
                       {' / '}
                       <span
                         className={
-                          previewStats.invalid > 0
-                            ? 'text-red-600 dark:text-red-400'
+                          previewStats.reviewCount + previewStats.mismatches > 0
+                            ? 'text-amber-600 dark:text-amber-400'
                             : 'text-muted-foreground'
                         }
                       >
-                        {previewStats.invalid}
+                        {previewStats.reviewCount + previewStats.mismatches}
                       </span>
                     </div>
                   </div>
@@ -2146,7 +2276,7 @@ export function ImportPage({
                   <div className="px-3 py-2 sm:col-span-2">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[11px] text-muted-foreground">
-                        Balance Reconciliation
+                        Balance Validation (Open + Cr − Dr = Close)
                       </span>
                       {liveReconciliation && liveReconciliation.status === 'matched' && (
                         <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
@@ -2165,8 +2295,13 @@ export function ImportPage({
                     {liveReconciliation &&
                     liveReconciliation.openingBalance !== undefined &&
                     liveReconciliation.closingBalance !== undefined ? (
-                      <div className="truncate font-mono text-[11px] tabular-nums text-foreground">
-                        Open {formatINR(liveReconciliation.openingBalance)} → Close{' '}
+                      <div
+                        className="truncate font-mono text-[11px] tabular-nums text-foreground"
+                        title={`Opening ${formatINR(liveReconciliation.openingBalance)} + Credits ${formatINR(liveReconciliation.totalCredits)} - Debits ${formatINR(liveReconciliation.totalDebits)} = Expected ${formatINR(liveReconciliation.expectedClosingBalance ?? 0)} vs Actual ${formatINR(liveReconciliation.closingBalance)}`}
+                      >
+                        {formatINR(liveReconciliation.openingBalance)} +{' '}
+                        {formatINR(liveReconciliation.totalCredits)} −{' '}
+                        {formatINR(liveReconciliation.totalDebits)} →{' '}
                         {formatINR(liveReconciliation.closingBalance)}
                       </div>
                     ) : (
@@ -2178,7 +2313,9 @@ export function ImportPage({
                 </div>
 
                 {(extractionDiagnostics.unrecognizedRows.length > 0 ||
-                  extractionDiagnostics.parsingErrors.length > 0) && (
+                  extractionDiagnostics.parsingErrors.length > 0 ||
+                  (extractionDiagnostics.skippedReasonCounts &&
+                    Object.keys(extractionDiagnostics.skippedReasonCounts).length > 0)) && (
                   <div className="border-t border-border">
                     <button
                       type="button"
@@ -2186,8 +2323,9 @@ export function ImportPage({
                       className="flex w-full items-center justify-between px-3 py-2 text-xs font-medium text-foreground hover:bg-secondary/40 cursor-pointer"
                     >
                       <span>
-                        Extraction Diagnostics Details · {extractionDiagnostics.unrecognizedRows.length}{' '}
-                        unrecognized row{extractionDiagnostics.unrecognizedRows.length === 1 ? '' : 's'}
+                        Extraction Validation Report · {extractionDiagnostics.skippedRows} skipped ·{' '}
+                        {extractionDiagnostics.unrecognizedRows.length} unrecognized row
+                        {extractionDiagnostics.unrecognizedRows.length === 1 ? '' : 's'}
                         {extractionDiagnostics.parsingErrors.length > 0
                           ? ` · ${extractionDiagnostics.parsingErrors.length} alert${
                               extractionDiagnostics.parsingErrors.length === 1 ? '' : 's'
@@ -2203,6 +2341,30 @@ export function ImportPage({
 
                     {showDiagnosticsDetails && (
                       <div className="space-y-3 border-t border-border bg-background/60 p-3 text-xs">
+                        {extractionDiagnostics.skippedReasonCounts &&
+                          Object.keys(extractionDiagnostics.skippedReasonCounts).length > 0 && (
+                            <div className="space-y-1">
+                              <div className="font-medium text-muted-foreground">
+                                Skipped Row Reasons ({extractionDiagnostics.skippedRows} non-transaction lines excluded)
+                              </div>
+                              <div className="flex flex-wrap gap-1.5">
+                                {Object.entries(extractionDiagnostics.skippedReasonCounts)
+                                  .sort((a, b) => b[1] - a[1])
+                                  .map(([reason, count]) => (
+                                    <span
+                                      key={reason}
+                                      className="rounded border border-border bg-card px-2 py-0.5 text-[11px] text-foreground"
+                                    >
+                                      {reason}{' '}
+                                      <span className="font-mono font-semibold tabular-nums text-muted-foreground">
+                                        ({count})
+                                      </span>
+                                    </span>
+                                  ))}
+                              </div>
+                            </div>
+                          )}
+
                         {extractionDiagnostics.parsingErrors.length > 0 && (
                           <div className="space-y-1">
                             <div className="font-medium text-muted-foreground">

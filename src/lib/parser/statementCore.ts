@@ -5,6 +5,8 @@ import type {
   ExtractionDiagnostics,
   ParsedRowPreview,
   PdfVisualColumnCluster,
+  SkippedRowCategory,
+  SkippedRowDetail,
   UnrecognizedRow,
 } from '../../types/finance';
 import { computeDedupeHash, parseNarration } from './narrationParser';
@@ -19,14 +21,18 @@ import {
 import {
   computeBalanceReconciliation,
   detectBankFromPdfLines,
+  detectBankWithEvidence,
   detectChronologicalOrder,
   detectPerPageColumnGeometry,
+  evaluateOcrFallbackResult,
   extractAmountMatchesFromText,
   isUsableOcrLine,
   normalizeOcrLineText,
   parsePdfStatementWithStrategies,
   reconstructPdfPositionedLines,
+  type BankDetectionResult,
   type BankPdfStrategy,
+  type OcrFallbackEvaluationResult,
   type PdfColumnGeometry,
   type PdfParseDetailedResult,
   type PdfPositionedItem,
@@ -39,9 +45,11 @@ export {
   computeBalanceReconciliation,
   detectBalanceMarkerRole,
   detectBankFromPdfLines,
+  detectBankWithEvidence,
   detectChronologicalOrder,
   detectPdfVisualColumns,
   detectPerPageColumnGeometry,
+  evaluateOcrFallbackResult,
   extractAmountMatchesFromText,
   isNonTransactionRole,
   isUsableOcrLine,
@@ -52,8 +60,10 @@ export {
   reconstructPdfPositionedLines,
 };
 export type {
+  BankDetectionResult,
   BankPdfStrategy,
   ManualPdfParseResult,
+  OcrFallbackEvaluationResult,
   PdfColumnGeometry,
   PdfParseDetailedResult,
   PdfPositionedItem,
@@ -239,7 +249,8 @@ export function parseAmountValue(input: unknown): number {
     .replace(/[₹$,\s()]/g, '')
     .replace(/^(?:CR|DR)/i, '')
     .replace(/(?:CR|DR)$/i, '')
-    .replace(/^[+-]/, '')
+    .replace(/^[+-]+/, '')
+    .replace(/[+-]+$/, '')
     .trim();
 
   if (!cleaned) return 0;
@@ -257,15 +268,20 @@ export function parseSignedAmount(input: unknown): number {
 
   const isNegative =
     raw.startsWith('-') ||
-    /^[₹$]\s*-/.test(raw) ||
+    /^-?\s*[₹$]\s*-/.test(raw) ||
+    /^-\s*[₹$]/.test(raw) ||
     /^(?:INR|RS)\.?\s*-/i.test(raw) ||
     /^\(.*\)$/.test(raw) ||
+    /^[₹$]\s*\(.*\)$/.test(raw) ||
+    /\d\s*-$/.test(raw) ||
     /(?:^|\s|\d)DR$/i.test(raw) ||
     /^DR(?:\s|\d)/i.test(raw);
   const isPositive =
     raw.startsWith('+') ||
+    /^\+\s*[₹$]/.test(raw) ||
     /^[₹$]\s*\+/.test(raw) ||
     /^(?:INR|RS)\.?\s*\+/i.test(raw) ||
+    /\d\s*\+$/.test(raw) ||
     /(?:^|\s|\d)CR$/i.test(raw) ||
     /^CR(?:\s|\d)/i.test(raw);
 
@@ -286,6 +302,9 @@ function isCombinedTypeHeader(h: string): boolean {
   );
 }
 
+const TABULAR_SUMMARY_CELL_REGEX =
+  /^(opening\s*bal(?:ance)?|closing\s*bal(?:ance)?|(?:effective\s+)?available\s*bal(?:ance)?|ledger\s*bal(?:ance)?|mod\s*bal(?:ance)?|uncleared\s*bal(?:ance)?|statement\s*summary|summary\s+of\s+(?:account|balances)|transaction\s+total|grand\s+total|total\s*(debit|credit|withdrawal|deposit|amount|balance)?s?:?|page\s+\d+|generated\s+on|end\s+of\s+statement|brought\s+forward|carried\s+forward|b\/f|c\/f|this\s+is\s+a\s+computer\s+generated|dr\s*count|cr\s*count)/i;
+
 export function isNoiseOrSeparatorRow(cells: string[]): boolean {
   const nonEmpty = cells.map((c) => String(c ?? '').trim()).filter(Boolean);
   if (nonEmpty.length === 0) return true;
@@ -294,11 +313,17 @@ export function isNoiseOrSeparatorRow(cells: string[]): boolean {
   // Pure separator rows like "******** ********" or "--------"
   if (/^[\s*\-=_.,:;|/\\]+$/.test(joined)) return true;
 
-  // Statement footers / summary rows (HDFC, SBI, ICICI, Axis, Kotak, PNB)
+  // Statement footers / summary rows (HDFC, SBI, ICICI, Axis, Kotak, PNB, BOI, Slice)
+  if (TABULAR_SUMMARY_CELL_REGEX.test(nonEmpty[0])) {
+    return true;
+  }
+
+  // Summary label in 2nd cell when 1st cell is not a date (e.g. blank col0 or "Total" in col1)
   if (
-    /^(opening\s*balance|closing\s*balance|statement\s*summary|total\s*(debit|credit|withdrawal|deposit|amount)?s?:?|page\s+\d+|generated\s+on|end\s+of\s+statement|brought\s+forward|carried\s+forward|b\/f|c\/f|this\s+is\s+a\s+computer\s+generated|dr\s*count|cr\s*count)/i.test(
-      nonEmpty[0]
-    )
+    nonEmpty.length >= 2 &&
+    !parseFlexibleDate(nonEmpty[0]) &&
+    TABULAR_SUMMARY_CELL_REGEX.test(nonEmpty[1]) &&
+    !/\b(charge|charges|fee|fees|penalty|upi|neft|imps|rtgs)\b/i.test(joined)
   ) {
     return true;
   }
@@ -493,7 +518,7 @@ export function buildTabularDataAtHeaderRow(
   const headers = (rawMatrix[safeIdx] || []).map((c) => String(c ?? '').trim());
   const rows = rawMatrix
     .slice(safeIdx + 1)
-    .filter((r) => !isNoiseOrSeparatorRow(r));
+    .filter((r) => r.some((c) => String(c ?? '').trim().length > 0));
 
   return {
     rawMatrix,
@@ -600,6 +625,8 @@ export function buildPreviewRowsFromTabularWithDiagnostics(params: {
   existingHashes: Set<string>;
   fileType?: 'csv' | 'xlsx' | 'xls';
   bankPreset?: BankCode;
+  printedOpeningBalance?: number;
+  printedClosingBalance?: number;
 }): TabularExtractionResult {
   const {
     rows,
@@ -612,28 +639,77 @@ export function buildPreviewRowsFromTabularWithDiagnostics(params: {
   const occurrenceCounts = new Map<string, number>();
   const previews: ParsedRowPreview[] = [];
   const unrecognizedRows: UnrecognizedRow[] = [];
+  const skippedRowDetails: SkippedRowDetail[] = [];
+  const skippedReasonCounts: Record<string, number> = {};
   const parsingErrors: string[] = [];
   let skippedRows = 0;
-  let printedOpeningBalance: number | undefined;
-  let printedClosingBalance: number | undefined;
+  let printedOpeningBalance: number | undefined = params.printedOpeningBalance;
+  let printedClosingBalance: number | undefined = params.printedClosingBalance;
+
+  const recordSkipped = (
+    rowIndex: number,
+    rawText: string,
+    category: SkippedRowCategory,
+    reason: string
+  ) => {
+    skippedRows++;
+    skippedReasonCounts[reason] = (skippedReasonCounts[reason] || 0) + 1;
+    if (skippedRowDetails.length < 300) {
+      skippedRowDetails.push({ pageNum: 1, rowIndex, rawText, category, reason });
+    }
+  };
 
   for (let rowIdx = 0; rowIdx < rows.length; rowIdx++) {
     const row = rows[rowIdx];
     const joinedRow = row.map((c) => String(c ?? '').trim()).filter(Boolean).join(' | ');
     if (isNoiseOrSeparatorRow(row)) {
+      if (!joinedRow) {
+        skippedRows++;
+        continue;
+      }
       // Still capture opening/closing balance if present on a summary row
       if (/(opening\s*bal|brought\s*forward|b\/f)/i.test(joinedRow)) {
         const amts = extractAmountMatchesFromText(joinedRow);
         if (amts.length > 0 && printedOpeningBalance === undefined) {
           printedOpeningBalance = amts[amts.length - 1].val;
         }
+        recordSkipped(
+          rowIdx + 1,
+          joinedRow,
+          'opening_balance',
+          'Opening / brought-forward balance excluded from transactions'
+        );
       } else if (/(closing\s*bal|carried\s*forward|c\/f)/i.test(joinedRow)) {
         const amts = extractAmountMatchesFromText(joinedRow);
         if (amts.length > 0) {
           printedClosingBalance = amts[amts.length - 1].val;
         }
+        const isClosing = /closing\s*bal/i.test(joinedRow);
+        recordSkipped(
+          rowIdx + 1,
+          joinedRow,
+          isClosing ? 'closing_balance' : 'carried_forward',
+          isClosing
+            ? 'Closing balance summary excluded from transactions'
+            : 'Carried-forward subtotal excluded from transactions'
+        );
+      } else if (/available\s*bal|ledger\s*bal|mod\s*bal|uncleared\s*bal/i.test(joinedRow)) {
+        recordSkipped(
+          rowIdx + 1,
+          joinedRow,
+          'available_balance',
+          'Available/ledger balance figure excluded from transactions'
+        );
+      } else if (/^[\s*\-=_.,:;|/\\]+$/.test(joinedRow.replace(/\s*\|\s*/g, ''))) {
+        recordSkipped(rowIdx + 1, joinedRow, 'separator', 'Visual separator row');
+      } else {
+        recordSkipped(
+          rowIdx + 1,
+          joinedRow,
+          'summary',
+          'Statement summary, total, or footer row excluded from transactions'
+        );
       }
-      skippedRows++;
       continue;
     }
 
@@ -642,18 +718,59 @@ export function buildPreviewRowsFromTabularWithDiagnostics(params: {
     const rawRef = mapping.refCol >= 0 ? String(row[mapping.refCol] ?? '').trim() : '';
     const rawBal = mapping.balanceCol >= 0 ? String(row[mapping.balanceCol] ?? '').trim() : '';
 
-    // Skip HDFC/SBI trailing summary blocks embedded after transactions (capturing opening/closing balances)
-    if (
-      /^(statement\s*summary|opening\s*balance|closing\s*balance|total\s*debit|total\s*credit|dr\s*count|cr\s*count)/i.test(
-        rawDate || rawNarr
-      )
-    ) {
-      if (/opening\s*balance/i.test(rawDate || rawNarr) && rawBal && printedOpeningBalance === undefined) {
-        printedOpeningBalance = parseSignedAmount(rawBal);
-      } else if (/closing\s*balance/i.test(rawDate || rawNarr) && rawBal) {
-        printedClosingBalance = parseSignedAmount(rawBal);
+    // Skip trailing summary / balance blocks (capturing opening/closing balances),
+    // while allowing dated Opening / Closing Balance rows to flow to detectBalanceMarkerRole
+    // so they become marked non-transaction anchor rows (rowRole: opening_balance | closing_balance).
+    const parsedDateEarly = parseFlexibleDate(rawDate);
+    const isDatedOpeningOrClosing =
+      Boolean(parsedDateEarly) &&
+      /^(opening\s*bal(?:ance)?|closing\s*bal(?:ance)?|balance\s*(?:b\/f|c\/f|brought\s*forward|carried\s*forward)|brought\s*forward|carried\s*forward|b\/f|c\/f)\b/i.test(
+        rawNarr
+      );
+    const summaryLabelTarget =
+      TABULAR_SUMMARY_CELL_REGEX.test(rawDate)
+        ? rawDate
+        : !isDatedOpeningOrClosing &&
+            TABULAR_SUMMARY_CELL_REGEX.test(rawNarr) &&
+            !/\b(charge|charges|fee|fees|penalty|upi|neft|imps|rtgs)\b/i.test(rawNarr)
+          ? rawNarr
+          : '';
+    if (summaryLabelTarget) {
+      if (/opening\s*bal|brought\s*forward|b\/f/i.test(summaryLabelTarget)) {
+        if (rawBal && printedOpeningBalance === undefined) {
+          printedOpeningBalance = parseSignedAmount(rawBal);
+        }
+        recordSkipped(
+          rowIdx + 1,
+          joinedRow,
+          'opening_balance',
+          'Opening balance row excluded from transactions'
+        );
+      } else if (/closing\s*bal/i.test(summaryLabelTarget)) {
+        if (rawBal) {
+          printedClosingBalance = parseSignedAmount(rawBal);
+        }
+        recordSkipped(
+          rowIdx + 1,
+          joinedRow,
+          'closing_balance',
+          'Closing balance row excluded from transactions'
+        );
+      } else if (/available\s*bal|ledger\s*bal|mod\s*bal|uncleared\s*bal/i.test(summaryLabelTarget)) {
+        recordSkipped(
+          rowIdx + 1,
+          joinedRow,
+          'available_balance',
+          'Available/ledger balance row excluded from transactions'
+        );
+      } else {
+        recordSkipped(
+          rowIdx + 1,
+          joinedRow,
+          'summary',
+          'Statement summary or total row excluded from transactions'
+        );
       }
-      skippedRows++;
       continue;
     }
 
@@ -682,8 +799,13 @@ export function buildPreviewRowsFromTabularWithDiagnostics(params: {
     }
 
     // Summary rows with no date that mention totals/balances
-    if (!parsedDate && /\b(total|summary|balance|opening|closing)\b/i.test(rawNarr || joinedRow)) {
-      skippedRows++;
+    if (!parsedDate && /\b(total|summary|balance|opening|closing|available)\b/i.test(rawNarr || joinedRow)) {
+      recordSkipped(
+        rowIdx + 1,
+        joinedRow,
+        'summary',
+        'Undated summary or balance total row excluded from transactions'
+      );
       continue;
     }
 
@@ -819,6 +941,26 @@ export function buildPreviewRowsFromTabularWithDiagnostics(params: {
     );
   }
 
+  const uncertainRowCount = reconciledRows.filter(
+    (r) =>
+      !isNonTransactionRole(r.rowRole) &&
+      (r.needsManualReview || r.reconciliation?.status === 'mismatch')
+  ).length;
+  const activeForConf = reconciledRows.filter((r) => !isNonTransactionRole(r.rowRole));
+  const parsingConfidence =
+    activeForConf.length > 0
+      ? Math.round(
+          activeForConf.reduce((sum, r) => sum + (r.extractionConfidence ?? 90), 0) /
+            activeForConf.length
+        )
+      : 0;
+  const statementFormat =
+    mapping.amountCol >= 0
+      ? mapping.typeCol >= 0
+        ? `${fileType.toUpperCase()} Combined Amount + Dr/Cr`
+        : `${fileType.toUpperCase()} Signed Single Amount`
+      : `${fileType.toUpperCase()} Separate Debit / Credit`;
+
   const diagnostics: ExtractionDiagnostics = {
     fileType,
     extractionMethod: 'tabular',
@@ -826,6 +968,12 @@ export function buildPreviewRowsFromTabularWithDiagnostics(params: {
     strategyUsed: `${fileType.toUpperCase()} Column Mapping (${
       mapping.amountCol >= 0 ? 'Combined Amount' : 'Separate Debit/Credit'
     })`,
+    statementFormat,
+    bankDetectionConfidence: bankPreset !== 'GENERIC' ? 'medium' : 'low',
+    bankDetectionReason:
+      bankPreset !== 'GENERIC'
+        ? `Identified ${bankPreset} from statement metadata or headers`
+        : 'Generic tabular column mapping',
     totalPages: 1,
     pagesProcessed: 1,
     rawLinesExtracted: rows.length,
@@ -833,8 +981,13 @@ export function buildPreviewRowsFromTabularWithDiagnostics(params: {
     successfullyParsed: reconciledRows.length,
     validCount,
     invalidCount,
+    uncertainRowCount,
     skippedRows,
+    skippedRowDetails,
+    skippedReasonCounts,
     duplicateCount,
+    parsingConfidence,
+    ocrStatus: 'not_needed',
     parsingErrors,
     unrecognizedRows,
     balanceReconciliation,

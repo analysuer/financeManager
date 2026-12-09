@@ -3,7 +3,12 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { Toaster, toast } from 'sonner';
 import { Info, FileUp, RotateCcw } from 'lucide-react';
 import { registerSW } from 'virtual:pwa-register';
-import { clearDemoDataOnly, db, saveAmountSegmentationConfigToDb } from './db/database';
+import {
+  clearDemoDataOnly,
+  db,
+  ensureFinTrackCategories,
+  saveAmountSegmentationConfigToDb,
+} from './db/database';
 import { seedDemoDatasetIfFresh } from './db/demoData';
 import type {
   AmountSegmentationConfig,
@@ -30,6 +35,8 @@ import { PeopleMerchantsPage } from './pages/PeopleMerchantsPage';
 import { TransfersPage } from './pages/TransfersPage';
 import { AnalyticsPage } from './pages/AnalyticsPage';
 import { SettingsBackupPage } from './pages/SettingsBackupPage';
+import { LoansEmisPage } from './pages/LoansEmisPage';
+import { InvestmentsPage } from './pages/InvestmentsPage';
 import { MoneyFlowAnalyzer } from './components/MoneyFlowAnalyzer';
 import { Button } from './components/ui/button';
 
@@ -60,6 +67,7 @@ export default function App() {
   const [amountConfig, setAmountConfig] = useState<AmountSegmentationConfig>(() =>
     loadAmountSegmentationConfig()
   );
+  const [importInitialMode, setImportInitialMode] = useState<'bulk' | 'audit' | 'single' | null>(null);
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     if (typeof window !== 'undefined') {
       const saved = window.localStorage.getItem('banklens-theme');
@@ -94,6 +102,7 @@ export default function App() {
   useEffect(() => {
     let mounted = true;
     seedDemoDatasetIfFresh()
+      .then(() => ensureFinTrackCategories())
       .then(() => migrateExistingTransactionClassifications())
       .catch((err) => {
         console.error('Database initialization error:', err);
@@ -216,7 +225,7 @@ export default function App() {
   if (!ready) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-background text-sm text-muted-foreground">
-        Initializing BankLens local storage...
+        Initializing finTrack local storage...
       </div>
     );
   }
@@ -282,14 +291,12 @@ export default function App() {
 
         <main className="flex-1 px-4 py-6 sm:px-6">
           <div className="mx-auto max-w-[1440px] space-y-5">
-            {/* Grouped Section Sub-Navigation: Accounts & Statements */}
-            {(activePage === 'accounts' ||
-              activePage === 'import' ||
-              activePage === 'transfers') && (
+            {/* Grouped Section Sub-Navigation: Bank Accounts & Internal Transfers */}
+            {(activePage === 'accounts' || activePage === 'transfers') && (
               <div
                 className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-3"
                 role="tablist"
-                aria-label="Accounts and Statements sections"
+                aria-label="Bank Accounts sections"
               >
                 <div className="inline-flex items-center gap-1 rounded-lg border border-border bg-secondary/40 p-1 text-xs">
                   <button
@@ -304,19 +311,6 @@ export default function App() {
                     }`}
                   >
                     Bank Accounts ({accounts.length})
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={activePage === 'import'}
-                    onClick={() => setActivePage('import')}
-                    className={`rounded-md px-3.5 py-1.5 font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                      activePage === 'import'
-                        ? 'bg-card text-foreground shadow-xs'
-                        : 'text-muted-foreground hover:text-foreground'
-                    }`}
-                  >
-                    Import Statements
                   </button>
                   <button
                     type="button"
@@ -340,7 +334,7 @@ export default function App() {
               </div>
             )}
 
-            {/* Grouped Section Sub-Navigation: Transactions */}
+            {/* Grouped Section Sub-Navigation: Transactions & Categories */}
             {(activePage === 'transactions' || activePage === 'categories') && (
               <div
                 className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-3"
@@ -383,14 +377,27 @@ export default function App() {
               </div>
             )}
 
-            {/* Grouped Section Sub-Navigation: Loans & Money Flow */}
-            {(activePage === 'loans' || activePage === 'money_flow') && (
+            {/* Grouped Section Sub-Navigation: People & Lending */}
+            {(activePage === 'people' || activePage === 'loans') && (
               <div
                 className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-3"
                 role="tablist"
-                aria-label="Loans and Money Flow sections"
+                aria-label="People and Lending sections"
               >
                 <div className="inline-flex items-center gap-1 rounded-lg border border-border bg-secondary/40 p-1 text-xs">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activePage === 'people'}
+                    onClick={() => setActivePage('people')}
+                    className={`rounded-md px-3.5 py-1.5 font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      activePage === 'people'
+                        ? 'bg-card text-foreground shadow-xs'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    People &amp; Merchants
+                  </button>
                   <button
                     type="button"
                     role="tab"
@@ -402,25 +409,12 @@ export default function App() {
                         : 'text-muted-foreground hover:text-foreground'
                     }`}
                   >
-                    Loans &amp; Receivables
+                    Lending &amp; Receivables
                     {sidebarCounts.activeLoans > 0 && (
                       <span className="ml-1.5 font-mono tabular-nums text-primary">
                         ({sidebarCounts.activeLoans})
                       </span>
                     )}
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={activePage === 'money_flow'}
-                    onClick={() => setActivePage('money_flow')}
-                    className={`rounded-md px-3.5 py-1.5 font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                      activePage === 'money_flow'
-                        ? 'bg-card text-foreground shadow-xs'
-                        : 'text-muted-foreground hover:text-foreground'
-                    }`}
-                  >
-                    Money Flow &amp; Fund Utilization
                   </button>
                 </div>
               </div>
@@ -437,6 +431,10 @@ export default function App() {
                 selectedAccountId={selectedAccountId}
                 onNavigate={setActivePage}
                 onDrillDown={handleDrillDown}
+                onOpenValidationAudit={() => {
+                  setImportInitialMode('audit');
+                  setActivePage('import');
+                }}
               />
             )}
 
@@ -470,14 +468,42 @@ export default function App() {
               />
             )}
 
+            {activePage === 'loans_emis' && (
+              <LoansEmisPage
+                accounts={accounts}
+                transactions={transactions}
+                entities={entities}
+                selectedAccountId={selectedAccountId}
+                onNavigate={setActivePage}
+                onDrillDown={handleDrillDown}
+              />
+            )}
+
+            {activePage === 'investments' && (
+              <InvestmentsPage
+                accounts={accounts}
+                transactions={transactions}
+                entities={entities}
+                selectedAccountId={selectedAccountId}
+                onNavigate={setActivePage}
+                onDrillDown={handleDrillDown}
+              />
+            )}
+
             {activePage === 'import' && (
               <ImportPage
                 accounts={accounts}
+                transactions={transactions}
                 categories={categories}
                 rules={rules}
                 entities={entities}
+                loans={loans}
+                loanRepayments={loanRepayments}
                 isDemoMode={isDemoMode}
+                initialMode={importInitialMode}
+                onConsumedInitialMode={() => setImportInitialMode(null)}
                 onNavigate={setActivePage}
+                onDrillDown={handleDrillDown}
               />
             )}
 
@@ -526,7 +552,10 @@ export default function App() {
               <MoneyFlowAnalyzer
                 accounts={accounts}
                 transactions={transactions}
+                categories={categories}
                 entities={entities}
+                loans={loans}
+                loanRepayments={loanRepayments}
                 selectedAccountId={selectedAccountId}
                 onDrillDown={handleDrillDown}
               />
@@ -538,6 +567,9 @@ export default function App() {
                 transactions={transactions}
                 categories={categories}
                 entities={entities}
+                contactGroups={contactGroups}
+                loans={loans}
+                loanRepayments={loanRepayments}
                 selectedAccountId={selectedAccountId}
                 amountConfig={amountConfig}
                 onSaveAmountConfig={handleSaveAmountConfig}

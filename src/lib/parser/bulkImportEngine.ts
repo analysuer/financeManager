@@ -32,15 +32,18 @@ import {
   detectFileFormatFromName,
   extractStatementMetadataFromLines,
   matchDetectedAccount,
+  runIsolatedBulkBatch,
   type BulkDuplicateCandidate,
   type DuplicateScope,
   type DuplicateStatus,
   type StatementFileMetadata,
   type SupportedStatementFormat,
 } from './bulkImportCore';
-import { evaluateRulesForTransaction } from '../engine/categorizationEngine';
+import {
+  classifyAndCategorizeTransaction,
+  evaluateRulesForTransaction,
+} from '../engine/categorizationEngine';
 import { doesTransactionMatchEntity } from '../engine/entityEngine';
-import { inferTransactionClassification } from '../engine/accountingEngine';
 import { detectInternalTransfers } from '../engine/transferDetector';
 import { generateId } from '../utils';
 
@@ -542,6 +545,8 @@ export async function processSingleStatementFile(
       existingHashes: emptyHashes,
       fileType: item.fileFormat,
       bankPreset: effectiveBankCode,
+      printedOpeningBalance: preliminaryMeta.openingBalance,
+      printedClosingBalance: preliminaryMeta.closingBalance,
     });
 
     const fullMeta = extractStatementMetadataFromLines({
@@ -660,15 +665,9 @@ export async function processBulkFilesWithConcurrency(
   },
   onItemUpdate: (updatedItem: BulkStatementFileItem) => void
 ): Promise<BulkStatementFileItem[]> {
-  const concurrency = Math.max(1, Math.min(options.concurrency ?? 2, 4));
-  const results = new Map<string, BulkStatementFileItem>();
-  let cursor = 0;
-
-  const worker = async () => {
-    while (cursor < items.length) {
-      const idx = cursor++;
-      const current = items[idx];
-
+  return runIsolatedBulkBatch(
+    items,
+    async (current) => {
       onItemUpdate({
         ...current,
         status: 'parsing',
@@ -677,7 +676,7 @@ export async function processBulkFilesWithConcurrency(
         errorMessage: undefined,
       });
 
-      const processed = await processSingleStatementFile(current, options, (pct, msg) => {
+      return processSingleStatementFile(current, options, (pct, msg) => {
         onItemUpdate({
           ...current,
           status: 'parsing',
@@ -685,19 +684,22 @@ export async function processBulkFilesWithConcurrency(
           progressMessage: msg,
         });
       });
-
-      results.set(processed.id, processed);
-      onItemUpdate(processed);
-
-      // Yield to browser paint loop between files to keep memory & UI snappy
-      await new Promise((resolve) => setTimeout(resolve, 0));
+    },
+    (current, err) => ({
+      ...current,
+      status: 'error',
+      progressPct: 100,
+      progressMessage: 'Extraction failed',
+      errorMessage:
+        err instanceof Error ? err.message : 'Unexpected error while parsing this file.',
+      rows: [],
+    }),
+    {
+      concurrency: options.concurrency ?? 2,
+      yieldBetweenItems: true,
+      onItemComplete: (processed) => onItemUpdate(processed),
     }
-  };
-
-  const workers = Array.from({ length: Math.min(concurrency, items.length) }, () => worker());
-  await Promise.all(workers);
-
-  return items.map((orig) => results.get(orig.id) || orig);
+  );
 }
 
 /**
@@ -805,6 +807,7 @@ export async function commitBulkImportBatch(params: {
   const createdGroupAccounts = new Map<string, BankAccount>();
   const newlyCreatedAccountIds = new Set<string>();
   const nonDemoEntities = entities.filter((e) => !e.isDemo);
+  const existingHistoryTxs = await db.transactions.filter((t) => !t.isDemo).toArray();
 
   const nowIso = new Date().toISOString();
   const txsToInsert: Transaction[] = [];
@@ -906,8 +909,16 @@ export async function commitBulkImportBatch(params: {
 
     const batchId = generateId('batch');
     let importedForFile = 0;
+    const isDescendingStatement =
+      item.diagnostics?.balanceReconciliation?.chronologicalOrder === 'descending';
+    const baseCommitTimeMs = Date.now();
 
-    for (const row of rowsToCommit) {
+    for (let rowIdx = 0; rowIdx < rowsToCommit.length; rowIdx++) {
+      const row = rowsToCommit[rowIdx];
+      const chronologicalOffsetMs = isDescendingStatement
+        ? rowsToCommit.length - 1 - rowIdx
+        : rowIdx;
+      const rowCreatedAt = new Date(baseCommitTimeMs + chronologicalOffsetMs).toISOString();
       const parsed = parseNarration(row.originalNarration);
       const resolvedConfidence: Transaction['categoryConfidence'] = row.categoryId
         ? row.categoryConfidence === 'manual'
@@ -948,7 +959,7 @@ export async function commitBulkImportBatch(params: {
         sourceFileName: item.fileName,
         statementId: item.statementId,
         isDemo: false,
-        createdAt: nowIso,
+        createdAt: rowCreatedAt,
       };
 
       // Link to consolidated beneficiary directory
@@ -965,42 +976,53 @@ export async function commitBulkImportBatch(params: {
         }
       }
 
-      // Apply financial classification conservatively (accounting ledger integrity)
-      const matchedRuleObj = row.suggestedRuleId
-        ? liveRules.find((r) => r.id === row.suggestedRuleId)
-        : undefined;
+      // Apply financial classification conservatively (accounting ledger integrity + Phase 2 auto-classification)
       if (row.classificationEdited && row.classification) {
         tx.classification = row.classification;
         tx.classificationStatus = 'manual';
         tx.isInternalTransfer = row.classification === 'internal_transfer';
         tx.classificationReason = 'Assigned manually during bulk import preview';
-      } else if (matchedRuleObj?.classification) {
-        if (row.categoryConfidence === 'high') {
-          tx.classification = matchedRuleObj.classification;
-          tx.classificationStatus = 'auto';
-          tx.isInternalTransfer = matchedRuleObj.classification === 'internal_transfer';
-          tx.classificationReason = `Matched automatic rule "${matchedRuleObj.name}"`;
-        } else {
-          tx.classification = 'unclassified';
-          tx.classificationStatus = 'review';
-          tx.suggestedClassification = matchedRuleObj.classification;
-          tx.classificationReason = `Suggested by rule "${matchedRuleObj.name}" — please confirm`;
-        }
       } else {
-        const inferredCls = inferTransactionClassification(tx);
-        tx.classification = inferredCls.classification;
-        tx.classificationStatus = inferredCls.classificationStatus;
-        tx.suggestedClassification = inferredCls.suggestedClassification;
-        tx.classificationReason = inferredCls.classificationReason;
+        const decision = classifyAndCategorizeTransaction(tx, {
+          rules: liveRules,
+          entities: nonDemoEntities,
+          historyTxs: existingHistoryTxs,
+        });
+        tx.classification = decision.classification;
+        tx.classificationStatus = decision.classificationStatus;
+        tx.suggestedClassification = decision.suggestedClassification;
+        tx.classificationReason = decision.reason;
+        tx.isInternalTransfer = decision.classification === 'internal_transfer';
+
+        if (tx.categoryConfidence !== 'manual') {
+          if (decision.categoryId) {
+            tx.categoryId = decision.categoryId;
+            tx.categoryConfidence = 'high';
+            tx.confidenceScore = decision.confidenceScore;
+            tx.matchReason = decision.reason;
+            tx.suggestedCategoryId = undefined;
+          } else if (decision.suggestedCategoryId && !tx.categoryId) {
+            tx.suggestedCategoryId = decision.suggestedCategoryId;
+            tx.categoryConfidence = 'review';
+            tx.confidenceScore = decision.confidenceScore;
+            tx.matchReason = decision.reason;
+          }
+        }
+        if (decision.matchedRuleId && !tx.suggestedRuleId) {
+          tx.suggestedRuleId = decision.matchedRuleId;
+        }
       }
 
+      const effectiveRuleId = tx.suggestedRuleId || row.suggestedRuleId;
       if (
-        row.suggestedRuleId &&
-        (tx.categoryConfidence === 'high' || tx.categoryConfidence === 'review')
+        effectiveRuleId &&
+        (tx.categoryConfidence === 'high' ||
+          tx.categoryConfidence === 'review' ||
+          tx.classificationStatus === 'auto')
       ) {
         ruleHitIncrements.set(
-          row.suggestedRuleId,
-          (ruleHitIncrements.get(row.suggestedRuleId) || 0) + 1
+          effectiveRuleId,
+          (ruleHitIncrements.get(effectiveRuleId) || 0) + 1
         );
       }
 

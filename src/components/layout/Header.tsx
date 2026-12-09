@@ -18,16 +18,18 @@ interface HeaderProps {
 
 const SECTION_BREADCRUMBS: Record<NavPage, { section: string; sub?: string }> = {
   dashboard: { section: 'Overview' },
-  accounts: { section: 'Accounts & Statements', sub: 'Bank Accounts' },
-  import: { section: 'Accounts & Statements', sub: 'Import Statements' },
-  transfers: { section: 'Accounts & Statements', sub: 'Internal Transfers' },
+  accounts: { section: 'Bank Accounts' },
+  transfers: { section: 'Bank Accounts', sub: 'Internal Transfers' },
   transactions: { section: 'Transactions' },
   categories: { section: 'Transactions', sub: 'Categories & Rules' },
-  people: { section: 'People & Merchants' },
-  loans: { section: 'Loans & Money Flow', sub: 'Loans & Receivables' },
-  money_flow: { section: 'Loans & Money Flow', sub: 'Money Flow' },
+  import: { section: 'Import Statements' },
+  people: { section: 'People & Lending', sub: 'People & Merchants' },
+  loans: { section: 'People & Lending', sub: 'Lending & Receivables' },
+  loans_emis: { section: 'Loans & EMIs' },
+  investments: { section: 'Investments' },
+  money_flow: { section: 'Money Flow' },
   analytics: { section: 'Analytics' },
-  settings: { section: 'Settings & Backup' },
+  settings: { section: 'Settings' },
 };
 
 export function Header({

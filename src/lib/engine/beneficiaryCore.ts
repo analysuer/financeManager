@@ -263,9 +263,20 @@ function matchesAliasSafely(text: string, alias: string, strictBoundary: boolean
   return re.test(text);
 }
 
-export function doesTransactionMatchEntity(tx: Transaction, entity: Entity): boolean {
+export type EntityMatchableTx = Pick<
+  Transaction,
+  'beneficiary' | 'originalNarration'
+> & {
+  entityId?: string;
+  isDemo?: boolean;
+  upiId?: string;
+  referenceNo?: string;
+  description?: string;
+};
+
+export function doesTransactionMatchEntity(tx: EntityMatchableTx, entity: Entity): boolean {
   if (tx.entityId === entity.id) return true;
-  if (Boolean(tx.isDemo) !== Boolean(entity.isDemo)) return false;
+  if (tx.isDemo !== undefined && Boolean(tx.isDemo) !== Boolean(entity.isDemo)) return false;
 
   // 1. Exact UPI ID match
   if (tx.upiId && entity.upiIds.some((u) => u.trim().toLowerCase() === tx.upiId!.trim().toLowerCase())) {
@@ -292,7 +303,7 @@ export function doesTransactionMatchEntity(tx: Transaction, entity: Entity): boo
   // 3. Explicit aliases (word-boundary guarded for person profiles or short aliases < 5 chars)
   const txBenef = tx.beneficiary.trim().toLowerCase();
   const txOrig = tx.originalNarration.toLowerCase();
-  const txDesc = tx.description.toLowerCase();
+  const txDesc = (tx.description || tx.originalNarration).toLowerCase();
 
   for (const rawAlias of entity.aliases) {
     const alias = rawAlias.trim().toLowerCase();
@@ -315,7 +326,7 @@ export function doesTransactionMatchEntity(tx: Transaction, entity: Entity): boo
  * Checks direct entityId first, then falls back to alias/UPI/account-identifier matching.
  */
 export function resolveTransactionEntity(
-  tx: Transaction,
+  tx: EntityMatchableTx,
   entities: Entity[],
   entityMap?: Map<string, Entity>
 ): Entity | undefined {

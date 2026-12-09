@@ -9,6 +9,7 @@ import type {
   Transaction,
 } from '../../../types/finance';
 import {
+  computeAccountBalanceReconciliation,
   computeBorrowerConsolidatedLoans,
   computeDeduplicatedInternalTransfers,
   computeFinancialLedgerMetrics,
@@ -21,7 +22,14 @@ import {
   getSuggestedCategoriesForClassification,
   isCategoryOptionalForClassification,
 } from '../classificationCategories';
-import { evaluateRulesForTransaction } from '../categorizationEngine';
+import {
+  buildRuleDraftFromUserCorrection,
+  classifyAndCategorizeTransaction,
+  detectRecurringTransactionPattern,
+  evaluateRulesForTransaction,
+  HIGH_CONFIDENCE_THRESHOLD,
+} from '../categorizationEngine';
+import { FINTRACK_CORE_CATEGORIES } from '../../../db/database';
 
 function makeAccount(id: string, bankName: string, openingBalance = 0): BankAccount {
   return {
@@ -52,6 +60,7 @@ function makeTx(partial: Partial<Transaction> & Pick<Transaction, 'id' | 'accoun
     upiId: partial.upiId,
     debit: partial.debit ?? 0,
     credit: partial.credit ?? 0,
+    balance: partial.balance,
     transactionType: partial.transactionType || 'UPI',
     categoryId: partial.categoryId,
     categoryConfidence: partial.categoryConfidence || 'manual',
@@ -63,7 +72,7 @@ function makeTx(partial: Partial<Transaction> & Pick<Transaction, 'id' | 'accoun
     loanId: partial.loanId,
     loanRepaymentPrincipal: partial.loanRepaymentPrincipal,
     loanRepaymentInterest: partial.loanRepaymentInterest,
-    dedupeHash: `hash_${partial.id}`,
+    dedupeHash: partial.dedupeHash ?? `hash_${partial.id}`,
     isDemo: false,
     createdAt: '2026-01-01T00:00:00Z',
   };
@@ -551,6 +560,497 @@ test('Smart category suggestions adapt to Financial Treatment and automatic rule
   assert.equal(evalRes.classification, 'money_lent');
   assert.equal(evalRes.categoryId, undefined);
   assert.equal(evalRes.confidence, 'high');
+});
+
+// =========================================================================
+// PHASE 2 TESTS — Comprehensive Accounting, Categorization & Reconciliation
+// =========================================================================
+
+// Test 8: Family contribution is NOT salary/business income
+test('Phase 2: Family contribution is tracked separately and never counted as salary or business income', () => {
+  const acc = makeAccount('acc_fam', 'SBI Bank', 10000);
+  const rawFamilyCredit = makeTx({
+    id: 'fam_raw',
+    accountId: 'acc_fam',
+    date: '2026-07-01',
+    credit: 25000,
+    originalNarration: 'IMPS/CR/FROM DAD FAMILY SUPPORT',
+    beneficiary: 'Father',
+    classification: undefined,
+    classificationStatus: undefined,
+  });
+
+  // Conservative inference must NOT auto-mark as actual_income; suggests family_contribution for review
+  const inferred = inferTransactionClassification(rawFamilyCredit);
+  assert.equal(inferred.classification, 'unclassified');
+  assert.equal(inferred.classificationStatus, 'review');
+  assert.equal(inferred.suggestedClassification, 'family_contribution');
+  assert.ok(inferred.confidenceScore < HIGH_CONFIDENCE_THRESHOLD);
+
+  // Confirmed family_contribution increases bank balance but contributes ₹0 to Actual Income
+  const confirmedFam: Transaction = {
+    ...rawFamilyCredit,
+    classification: 'family_contribution',
+    classificationStatus: 'manual',
+  };
+  const m = computeFinancialLedgerMetrics({ accounts: [acc], transactions: [confirmedFam] });
+  assert.equal(m.periodFamilyContributions, 25000);
+  assert.equal(m.actualIncome, 0);
+  assert.equal(m.genuineIncome, 0);
+  assert.equal(m.totalBankBalances, 35000);
+  assert.equal(getTransactionActualIncome(confirmedFam), 0);
+});
+
+// Test 9: Credit Card Bill Payment counted ONCE; Credit Card EMI NEVER double-counted
+test('Phase 2: Credit Card Bill Payment counts once as personal expense and underlying Credit Card EMI is not double-counted', () => {
+  const acc = makeAccount('acc_cc', 'HDFC Bank', 100000);
+
+  const ccBillRaw = makeTx({
+    id: 'cc_bill',
+    accountId: 'acc_cc',
+    date: '2026-07-05',
+    debit: 18500,
+    originalNarration: 'UPI/DR/CRED CLUB/CREDIT CARD BILL PAYMENT',
+    beneficiary: 'CRED',
+    classification: undefined,
+    classificationStatus: undefined,
+  });
+  const ccBillInf = inferTransactionClassification(ccBillRaw);
+  assert.equal(ccBillInf.classification, 'credit_card_bill_payment');
+  assert.equal(ccBillInf.classificationStatus, 'auto');
+
+  const ccEmiRaw = makeTx({
+    id: 'cc_emi',
+    accountId: 'acc_cc',
+    date: '2026-07-06',
+    debit: 3500,
+    originalNarration: 'AUTODEBIT CREDIT CARD EMI INSTALLMENT 3/6',
+    beneficiary: 'HDFC Card EMI',
+    transactionType: 'AUTO_DEBIT',
+    classification: undefined,
+    classificationStatus: undefined,
+  });
+  const ccEmiInf = inferTransactionClassification(ccEmiRaw);
+  assert.equal(ccEmiInf.classification, 'credit_card_emi');
+  assert.equal(ccEmiInf.classificationStatus, 'auto');
+
+  const ccBillTx: Transaction = { ...ccBillRaw, ...ccBillInf };
+  const ccEmiTx: Transaction = { ...ccEmiRaw, ...ccEmiInf };
+
+  // Default accounting view ('bill_payment'): bill payment counts ONCE, card EMI = 0 in Actual Expenses
+  assert.equal(getTransactionActualExpense(ccBillTx), 18500);
+  assert.equal(getTransactionActualExpense(ccEmiTx), 0);
+
+  const mBillView = computeFinancialLedgerMetrics({
+    accounts: [acc],
+    transactions: [ccBillTx, ccEmiTx],
+  });
+  assert.equal(mBillView.periodCreditCardBillPayments, 18500);
+  assert.equal(mBillView.periodCreditCardEmis, 3500);
+  assert.equal(mBillView.actualExpenses, 18500);
+
+  // Alternate accounting view ('underlying_emi'): card EMI counts ONCE, bill payment = 0
+  const mEmiView = computeFinancialLedgerMetrics({
+    accounts: [acc],
+    transactions: [ccBillTx, ccEmiTx],
+    creditCardExpenseMode: 'underlying_emi',
+  });
+  assert.equal(mEmiView.actualExpenses, 3500);
+});
+
+// Test 10: Personal Loan Disbursement (Borrowing) & Personal Loan EMI distinguished from personal expenses
+test('Phase 2: Personal loan disbursement is borrowing (not income) and Personal Loan EMI is distinct from ordinary personal expenses', () => {
+  const acc = makeAccount('acc_pl', 'ICICI Bank', 50000);
+
+  const disbRaw = makeTx({
+    id: 'pl_disb',
+    accountId: 'acc_pl',
+    date: '2026-07-01',
+    credit: 200000,
+    originalNarration: 'NEFT CR PERSONAL LOAN DISBURSEMENT ICICI',
+    beneficiary: 'ICICI Personal Loan',
+    classification: undefined,
+    classificationStatus: undefined,
+  });
+  const disbInf = inferTransactionClassification(disbRaw);
+  assert.equal(disbInf.suggestedClassification, 'money_borrowed');
+  assert.equal(disbInf.classificationStatus, 'review');
+
+  const emiRaw = makeTx({
+    id: 'pl_emi',
+    accountId: 'acc_pl',
+    date: '2026-08-01',
+    debit: 12000,
+    originalNarration: 'NACH/DR/ICICI PERSONAL LOAN EMI',
+    beneficiary: 'ICICI Personal Loan',
+    transactionType: 'AUTO_DEBIT',
+    classification: undefined,
+    classificationStatus: undefined,
+  });
+  const emiInf = inferTransactionClassification(emiRaw);
+  assert.equal(emiInf.classification, 'personal_loan_emi');
+  assert.equal(emiInf.classificationStatus, 'auto');
+
+  const foodTx = makeTx({
+    id: 'food_1',
+    accountId: 'acc_pl',
+    date: '2026-08-02',
+    debit: 800,
+    classification: 'actual_expense',
+    categoryId: 'cat_food',
+    beneficiary: 'Swiggy',
+  });
+
+  const disbTx: Transaction = { ...disbRaw, classification: 'money_borrowed', classificationStatus: 'manual' };
+  const emiTx: Transaction = { ...emiRaw, ...emiInf };
+
+  const m = computeFinancialLedgerMetrics({
+    accounts: [acc],
+    transactions: [disbTx, emiTx, foodTx],
+  });
+
+  assert.equal(m.actualIncome, 0); // Personal loan disbursement is NEVER income
+  assert.equal(m.actualExpenses, 800); // Personal loan EMI is NEVER lumped into ordinary personal expenses
+  assert.equal(m.periodMoneyBorrowed, 200000);
+  assert.equal(m.periodPersonalLoanEmis, 12000);
+  assert.equal(m.totalLiabilities, 188000); // 200,000 borrowed - 12,000 EMI
+  assert.equal(m.totalBankBalances, 237200); // 50k + 200k - 12k - 800
+  // Net Financial Position = 237,200 (bank) - 188,000 (liability) = 49,200 (= 50,000 opening - 800 food expense!)
+  assert.equal(m.netFinancialPosition, 49200);
+});
+
+// Test 11: ATM Cash Withdrawals are cash movements, NOT personal expenses
+test('Phase 2: ATM cash withdrawals are classified as cash_withdrawal and excluded from expenses', () => {
+  const acc = makeAccount('acc_atm', 'SBI Bank', 30000);
+  const atmTxRaw = makeTx({
+    id: 'atm_1',
+    accountId: 'acc_atm',
+    date: '2026-07-10',
+    debit: 5000,
+    originalNarration: 'ATM WDL NFS/CASH/123456/MUMBAI',
+    beneficiary: 'ATM Cash Withdrawal',
+    transactionType: 'ATM',
+    classification: undefined,
+    classificationStatus: undefined,
+  });
+
+  const inf = inferTransactionClassification(atmTxRaw);
+  assert.equal(inf.classification, 'cash_withdrawal');
+  assert.equal(inf.classificationStatus, 'auto');
+
+  const atmTx: Transaction = { ...atmTxRaw, ...inf };
+  assert.equal(getTransactionActualExpense(atmTx), 0);
+
+  const m = computeFinancialLedgerMetrics({ accounts: [acc], transactions: [atmTx] });
+  assert.equal(m.actualExpenses, 0);
+  assert.equal(m.periodCashWithdrawals, 5000);
+  assert.equal(m.totalBankBalances, 25000);
+});
+
+// Test 12: Category NEVER automatically determines income vs expense + Incorrect classification correction creates reusable rule
+test('Phase 2: Category does not auto-determine income/expense and user correction builds reusable rule', () => {
+  // Peer credit tagged with Food category must NOT automatically become actual_income or actual_expense
+  const trickyDebit = makeTx({
+    id: 'cat_decouple_1',
+    accountId: 'acc_1',
+    date: '2026-07-11',
+    debit: 15000,
+    originalNarration: 'UPI/DR/987654/RAHUL SHARMA/rahul@okaxis',
+    beneficiary: 'Rahul Sharma',
+    upiId: 'rahul@okaxis',
+    categoryId: 'cat_food',
+    classification: undefined,
+    classificationStatus: undefined,
+  });
+  const infDebit = inferTransactionClassification(trickyDebit);
+  assert.equal(infDebit.classification, 'unclassified');
+  assert.equal(infDebit.classificationStatus, 'review');
+
+  const trickyCredit = makeTx({
+    id: 'cat_decouple_2',
+    accountId: 'acc_1',
+    date: '2026-07-12',
+    credit: 30000,
+    originalNarration: 'IMPS/CR/888888/AMIT VERMA',
+    beneficiary: 'Amit Verma',
+    categoryId: 'cat_salary',
+    classification: undefined,
+    classificationStatus: undefined,
+  });
+  const infCredit = inferTransactionClassification(trickyCredit);
+  assert.equal(infCredit.classification, 'unclassified');
+  assert.equal(infCredit.classificationStatus, 'review');
+
+  // Verify all 15 required finTrack editable categories are present in FINTRACK_CORE_CATEGORIES
+  const coreNames = FINTRACK_CORE_CATEGORIES.map((c) => c.name);
+  for (const required of [
+    'Water',
+    'Breakfast',
+    'Food',
+    'Lending',
+    'Borrowing',
+    'Credit Card Bills',
+    'EMI',
+    'Credit Card EMI',
+    'Personal Loan',
+    'Clothes',
+    'Rent + Electricity',
+    'Entertainment',
+    'Bike Service',
+    'Fuel',
+    'Miscellaneous',
+  ]) {
+    assert.ok(coreNames.includes(required), `Missing required finTrack category: ${required}`);
+  }
+
+  // User corrects Rahul Sharma debit to Money Lent -> builds a reusable exact-UPI person rule
+  const ruleDraft = buildRuleDraftFromUserCorrection(trickyDebit, {
+    classification: 'money_lent',
+    categoryId: 'cat_lending',
+  });
+  assert.equal(ruleDraft.matchField, 'upiId');
+  assert.equal(ruleDraft.matchType, 'exact');
+  assert.equal(ruleDraft.pattern, 'rahul@okaxis');
+  assert.equal(ruleDraft.classification, 'money_lent');
+  assert.equal(ruleDraft.categoryId, 'cat_lending');
+  assert.equal(ruleDraft.isPersonRule, true);
+});
+
+// Test 13: Beneficiary aliases, person-vs-merchant distinction, recurring patterns & calibrated confidence
+test('Phase 2: Auto-categorization resolves beneficiary aliases, distinguishes people vs merchants, detects recurring transactions, and never auto-confirms low confidence', () => {
+  const entities: Entity[] = [
+    {
+      id: 'ent_rohit',
+      name: 'Rohit Mehta',
+      entityType: 'person',
+      aliases: ['rohit', 'rohit m', 'rohit mehta'],
+      upiIds: ['rohit@okhdfcbank', 'rohit.mehta@ybl'],
+      isDemo: false,
+      createdAt: '2026-01-01T00:00:00Z',
+    },
+    {
+      id: 'ent_swiggy',
+      name: 'Swiggy',
+      entityType: 'merchant',
+      aliases: ['bundl technologies', 'swiggy instamart'],
+      upiIds: ['swiggy@icici'],
+      isDemo: false,
+      createdAt: '2026-01-01T00:00:00Z',
+    },
+  ];
+
+  // Rule created on Rohit's first UPI ID must also match his second UPI ID via consolidated beneficiary aliases!
+  const rohitRule: CategorizationRule = {
+    id: 'rule_rohit_rent',
+    name: 'Rohit Mehta (rohit@okhdfcbank)',
+    matchField: 'upiId',
+    matchType: 'exact',
+    pattern: 'rohit@okhdfcbank',
+    transactionDirection: 'debit',
+    classification: 'actual_expense',
+    categoryId: 'cat_rent_electricity',
+    confidence: 'high',
+    isPersonRule: true,
+    enabled: true,
+    hitCount: 3,
+    createdAt: '2026-01-01T00:00:00Z',
+  };
+
+  const rohitHistory: Transaction[] = [
+    makeTx({
+      id: 'rent_m1',
+      accountId: 'acc_1',
+      date: '2026-04-05',
+      debit: 14000,
+      beneficiary: 'Rohit M',
+      upiId: 'rohit@okhdfcbank',
+      classification: 'actual_expense',
+      classificationStatus: 'manual',
+      categoryId: 'cat_rent_electricity',
+    }),
+    makeTx({
+      id: 'rent_m2',
+      accountId: 'acc_1',
+      date: '2026-05-05',
+      debit: 14000,
+      beneficiary: 'Rohit Mehta',
+      upiId: 'rohit@okhdfcbank',
+      classification: 'actual_expense',
+      classificationStatus: 'manual',
+      categoryId: 'cat_rent_electricity',
+    }),
+  ];
+
+  const newRohitTxViaAlias = makeTx({
+    id: 'rent_m3',
+    accountId: 'acc_1',
+    date: '2026-06-05',
+    debit: 14000,
+    beneficiary: 'Rohit M',
+    upiId: 'rohit.mehta@ybl',
+    classification: undefined,
+    classificationStatus: undefined,
+  });
+
+  // 1. Recurring detection across alias UPI IDs
+  const recurring = detectRecurringTransactionPattern(newRohitTxViaAlias, rohitHistory, entities);
+  assert.equal(recurring.isRecurring, true);
+  assert.equal(recurring.occurrences, 3);
+  assert.equal(recurring.matchedClassification, 'actual_expense');
+  assert.equal(recurring.matchedCategoryId, 'cat_rent_electricity');
+
+  // 2. Alias-aware rule evaluation
+  const decisionViaAlias = classifyAndCategorizeTransaction(newRohitTxViaAlias, {
+    rules: [rohitRule],
+    entities,
+    historyTxs: rohitHistory,
+  });
+  assert.equal(decisionViaAlias.classification, 'actual_expense');
+  assert.equal(decisionViaAlias.classificationStatus, 'auto');
+  assert.equal(decisionViaAlias.categoryId, 'cat_rent_electricity');
+  assert.equal(decisionViaAlias.entityType, 'person');
+  assert.equal(decisionViaAlias.isRecurring, true);
+  assert.ok(decisionViaAlias.confidenceScore >= HIGH_CONFIDENCE_THRESHOLD);
+
+  // 3. Previously classified merchant history auto-classifies with high confidence even without a rule
+  const swiggyHist = makeTx({
+    id: 'sw_1',
+    accountId: 'acc_1',
+    date: '2026-06-01',
+    debit: 420,
+    beneficiary: 'Swiggy',
+    originalNarration: 'UPI/DR/SWIGGY/swiggy@icici',
+    classification: 'actual_expense',
+    classificationStatus: 'manual',
+    categoryId: 'cat_food',
+  });
+  const newSwiggyTx = makeTx({
+    id: 'sw_2',
+    accountId: 'acc_1',
+    date: '2026-06-12',
+    debit: 350,
+    beneficiary: 'Bundl Technologies',
+    originalNarration: 'POS BUNDL TECHNOLOGIES PVT LTD',
+    classification: undefined,
+    classificationStatus: undefined,
+  });
+  const swiggyDecision = classifyAndCategorizeTransaction(newSwiggyTx, {
+    rules: [],
+    entities,
+    historyTxs: [swiggyHist],
+  });
+  assert.equal(swiggyDecision.entityType, 'merchant');
+  assert.equal(swiggyDecision.classification, 'actual_expense');
+  assert.equal(swiggyDecision.classificationStatus, 'auto');
+  assert.equal(swiggyDecision.categoryId, 'cat_food');
+  assert.ok(swiggyDecision.confidenceScore >= HIGH_CONFIDENCE_THRESHOLD);
+
+  // 4. Uncertain / single-occurrence person history with conflicting/weak signal NEVER auto-confirms
+  const uncertainPeer = makeTx({
+    id: 'peer_uncertain',
+    accountId: 'acc_1',
+    date: '2026-06-15',
+    debit: 5000,
+    beneficiary: 'Unknown Friend',
+    originalNarration: 'UPI/DR/UNKNOWN FRIEND/friend@ybl',
+    upiId: 'friend@ybl',
+    classification: undefined,
+    classificationStatus: undefined,
+  });
+  const uncertainDecision = classifyAndCategorizeTransaction(uncertainPeer, {
+    rules: [],
+    entities,
+    historyTxs: [],
+  });
+  assert.equal(uncertainDecision.classification, 'unclassified');
+  assert.equal(uncertainDecision.classificationStatus, 'review');
+  assert.ok(uncertainDecision.confidenceScore < HIGH_CONFIDENCE_THRESHOLD);
+});
+
+// Test 14: Balance Reconciliation — matched, missing transaction gap, duplicate import & unavailable balance
+test('Phase 2: Balance reconciliation accurately detects matched balances, missing gaps, duplicate imports, opening discrepancies, and unavailable balances', () => {
+  // Scenario A: Cleanly reconciled account
+  const accClean = makeAccount('acc_clean', 'HDFC Bank', 10000);
+  const txsClean: Transaction[] = [
+    makeTx({ id: 'c1', accountId: 'acc_clean', date: '2026-07-01', credit: 5000, balance: 15000, originalNarration: 'SALARY CR' }),
+    makeTx({ id: 'c2', accountId: 'acc_clean', date: '2026-07-02', debit: 2000, balance: 13000, originalNarration: 'SWIGGY FOOD' }),
+  ];
+  const reconClean = computeAccountBalanceReconciliation([accClean], txsClean);
+  assert.equal(reconClean.accounts[0].status, 'reconciled');
+  assert.equal(reconClean.accounts[0].expectedClosingBalance, 13000);
+  assert.equal(reconClean.accounts[0].actualStatementBalance, 13000);
+  assert.equal(reconClean.accounts[0].difference, 0);
+  assert.equal(reconClean.accounts[0].unresolvedAmount, 0);
+  assert.equal(reconClean.accounts[0].potentialDuplicates.length, 0);
+  assert.equal(reconClean.accounts[0].possibleMissingTransactions.length, 0);
+
+  // Scenario B: Missing debit transaction of ₹2,500 between two statement rows
+  const accGap = makeAccount('acc_gap', 'SBI Bank', 10000);
+  const txsGap: Transaction[] = [
+    makeTx({ id: 'g1', accountId: 'acc_gap', date: '2026-07-05', debit: 1000, balance: 9000, originalNarration: 'FUEL PUMP' }),
+    // Missing ₹2,500 debit between Jul 5 and Jul 10!
+    makeTx({ id: 'g2', accountId: 'acc_gap', date: '2026-07-10', debit: 500, balance: 6000, originalNarration: 'BREAKFAST CAFE' }),
+  ];
+  const reconGap = computeAccountBalanceReconciliation([accGap], txsGap);
+  const gapAcc = reconGap.accounts[0];
+  assert.equal(gapAcc.status, 'mismatch');
+  assert.equal(gapAcc.expectedClosingBalance, 8500);
+  assert.equal(gapAcc.actualStatementBalance, 6000);
+  assert.equal(gapAcc.difference, -2500);
+  assert.equal(gapAcc.possibleMissingTransactions.length, 1);
+  assert.equal(gapAcc.possibleMissingTransactions[0].beforeTxId, 'g1');
+  assert.equal(gapAcc.possibleMissingTransactions[0].afterTxId, 'g2');
+  assert.equal(gapAcc.possibleMissingTransactions[0].missingDelta, -2500);
+  assert.equal(gapAcc.possibleMissingTransactions[0].direction, 'missing_debit');
+  assert.equal(gapAcc.unresolvedAmount, 0); // Fully explained by identified missing gap!
+
+  // Scenario C: Duplicate import of ₹1,000 debit (detected as duplicate, NOT misreported as missing credit)
+  const accDup = makeAccount('acc_dup', 'ICICI Bank', 10000);
+  const txsDup: Transaction[] = [
+    makeTx({
+      id: 'd1',
+      accountId: 'acc_dup',
+      date: '2026-07-05',
+      debit: 1000,
+      balance: 9000,
+      beneficiary: 'Zomato',
+      originalNarration: 'UPI/DR/ZOMATO/ORDER 123',
+      dedupeHash: 'dup_same_hash',
+    }),
+    makeTx({
+      id: 'd2',
+      accountId: 'acc_dup',
+      date: '2026-07-05',
+      debit: 1000,
+      balance: 9000,
+      beneficiary: 'Zomato',
+      originalNarration: 'UPI/DR/ZOMATO/ORDER 123',
+      dedupeHash: 'dup_same_hash',
+    }),
+  ];
+  const reconDup = computeAccountBalanceReconciliation([accDup], txsDup);
+  const dupAcc = reconDup.accounts[0];
+  assert.equal(dupAcc.status, 'mismatch');
+  assert.equal(dupAcc.expectedClosingBalance, 8000);
+  assert.equal(dupAcc.actualStatementBalance, 9000);
+  assert.equal(dupAcc.difference, 1000);
+  assert.equal(dupAcc.potentialDuplicates.length, 1);
+  assert.equal(dupAcc.potentialDuplicates[0].txAId, 'd1');
+  assert.equal(dupAcc.potentialDuplicates[0].txBId, 'd2');
+  assert.equal(dupAcc.possibleMissingTransactions.length, 0);
+  assert.equal(dupAcc.unresolvedAmount, 0); // Fully explained by identified duplicate!
+
+  // Scenario D: Statement balance unavailable (never invented!)
+  const accNoBal = makeAccount('acc_nobal', 'Axis Bank', 20000);
+  const txsNoBal: Transaction[] = [
+    makeTx({ id: 'nb1', accountId: 'acc_nobal', date: '2026-07-01', debit: 1500, balance: undefined, originalNarration: 'BIKE SERVICE' }),
+  ];
+  const reconNoBal = computeAccountBalanceReconciliation([accNoBal], txsNoBal);
+  assert.equal(reconNoBal.accounts[0].status, 'unavailable');
+  assert.equal(reconNoBal.accounts[0].expectedClosingBalance, 18500);
+  assert.equal(reconNoBal.accounts[0].actualStatementBalance, null);
+  assert.equal(reconNoBal.accounts[0].difference, null);
+  assert.equal(reconNoBal.accounts[0].unresolvedAmount, null);
 });
 
 console.log(`\nAll ${passed} personal ledger accounting tests passed!`);

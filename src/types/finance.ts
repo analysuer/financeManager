@@ -2,6 +2,8 @@ export type NavPage =
   | 'dashboard'
   | 'transactions'
   | 'loans'
+  | 'loans_emis'
+  | 'investments'
   | 'import'
   | 'accounts'
   | 'categories'
@@ -66,13 +68,18 @@ export type CategoryConfidence = 'manual' | 'high' | 'review' | 'uncategorized';
 
 export type FinancialClassification =
   | 'capital_introduced'
+  | 'family_contribution'
   | 'internal_transfer'
+  | 'cash_withdrawal'
   | 'money_lent'
   | 'loan_principal_recovered'
   | 'loan_interest_received'
   | 'actual_income'
   | 'actual_expense'
+  | 'credit_card_bill_payment'
+  | 'credit_card_emi'
   | 'money_borrowed'
+  | 'personal_loan_emi'
   | 'loan_principal_repaid'
   | 'investment'
   | 'investment_redemption'
@@ -466,6 +473,25 @@ export interface UnrecognizedRow {
   reason: string;
 }
 
+export type SkippedRowCategory =
+  | 'header'
+  | 'footer_metadata'
+  | 'opening_balance'
+  | 'closing_balance'
+  | 'available_balance'
+  | 'carried_forward'
+  | 'summary'
+  | 'separator'
+  | 'custom_skip';
+
+export interface SkippedRowDetail {
+  pageNum?: number;
+  rowIndex: number;
+  rawText: string;
+  category: SkippedRowCategory;
+  reason: string;
+}
+
 export interface BalanceReconciliation {
   status: 'matched' | 'mismatch' | 'unavailable';
   openingBalance?: number;
@@ -484,6 +510,10 @@ export interface ExtractionDiagnostics {
   fileType: 'pdf' | 'csv' | 'xlsx' | 'xls';
   detectedBank: BankCode;
   strategyUsed: string;
+  statementFormat?: string;
+  bankDetectionConfidence?: 'high' | 'medium' | 'low';
+  bankDetectionReason?: string;
+  strategyMismatchWarning?: string;
   extractionMethod?: 'digital_text' | 'hybrid_ocr' | 'ocr' | 'tabular';
   totalPages: number;
   pagesProcessed: number;
@@ -492,10 +522,16 @@ export interface ExtractionDiagnostics {
   successfullyParsed: number;
   validCount: number;
   invalidCount: number;
+  uncertainRowCount?: number;
   skippedRows: number;
+  skippedRowDetails?: SkippedRowDetail[];
+  skippedReasonCounts?: Record<string, number>;
   duplicateCount: number;
+  parsingConfidence?: number;
   ocrPagesProcessed?: number;
   ocrAverageConfidence?: number;
+  ocrStatus?: 'not_needed' | 'recommended' | 'succeeded' | 'blank_output' | 'failed';
+  ocrFallbackError?: string;
   parsingErrors: string[];
   unrecognizedRows: UnrecognizedRow[];
   balanceReconciliation: BalanceReconciliation;

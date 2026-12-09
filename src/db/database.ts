@@ -23,19 +23,34 @@ import {
   saveAmountSegmentationConfigToLocalStorage,
 } from '../lib/engine/amountSegmentationEngine';
 
-export const DEFAULT_CATEGORIES: Category[] = [
+export const FINTRACK_CORE_CATEGORIES: Category[] = [
+  { id: 'cat_water', name: 'Water', subcategories: ['Drinking Water', 'Water Can / Delivery'], type: 'expense', color: '#0284c7', isDefault: true },
+  { id: 'cat_breakfast', name: 'Breakfast', subcategories: ['Morning Snacks', 'Tea & Coffee', 'Tiffin'], type: 'expense', color: '#f59e0b', isDefault: true },
   { id: 'cat_food', name: 'Food', subcategories: ['Dining Out', 'Food Delivery', 'Groceries', 'Coffee & Snacks'], type: 'expense', color: '#ea580c', isDefault: true },
-  { id: 'cat_shopping', name: 'Shopping', subcategories: ['Online Retail', 'Apparel', 'Electronics', 'Home Goods'], type: 'expense', color: '#7c3aed', isDefault: true },
-  { id: 'cat_travel', name: 'Travel', subcategories: ['Cabs & Auto', 'Flights', 'Trains & Metro', 'Hotels'], type: 'expense', color: '#0284c7', isDefault: true },
-  { id: 'cat_bills', name: 'Bills', subcategories: ['Electricity', 'Broadband & Wi-Fi', 'Mobile Recharge', 'Water & Gas', 'DTH & Subscriptions'], type: 'expense', color: '#0d9488', isDefault: true },
-  { id: 'cat_rent', name: 'Rent', subcategories: ['House Rent', 'Maintenance', 'Security Deposit'], type: 'expense', color: '#b45309', isDefault: true },
+  { id: 'cat_lending', name: 'Lending', subcategories: ['Personal Loan Given', 'Friend Loan', 'Family Loan'], type: 'both', color: '#2563eb', isDefault: true },
+  { id: 'cat_borrowing', name: 'Borrowing', subcategories: ['Personal Borrowing', 'Family Borrowing', 'Loan Repayment'], type: 'both', color: '#d97706', isDefault: true },
+  { id: 'cat_credit_card_bills', name: 'Credit Card Bills', subcategories: ['Credit Card Bill Payment', 'Auto Pay'], type: 'expense', color: '#e11d48', isDefault: true },
+  { id: 'cat_emi', name: 'EMI', subcategories: ['Personal Loan EMI', 'Home Loan', 'Vehicle Loan'], type: 'both', color: '#dc2626', isDefault: true },
+  { id: 'cat_credit_card_emi', name: 'Credit Card EMI', subcategories: ['Merchant EMI', 'Smart EMI'], type: 'both', color: '#be123c', isDefault: true },
+  { id: 'cat_personal_loan', name: 'Personal Loan', subcategories: ['Disbursement', 'Installment', 'Prepayment'], type: 'both', color: '#b91c1c', isDefault: true },
+  { id: 'cat_clothes', name: 'Clothes', subcategories: ['Apparel', 'Footwear', 'Accessories'], type: 'expense', color: '#8b5cf6', isDefault: true },
+  { id: 'cat_rent_electricity', name: 'Rent + Electricity', subcategories: ['House Rent', 'Electricity Bill', 'Maintenance'], type: 'expense', color: '#b45309', isDefault: true },
+  { id: 'cat_entertainment', name: 'Entertainment', subcategories: ['Movies', 'Streaming', 'Events', 'Gaming'], type: 'expense', color: '#9333ea', isDefault: true },
+  { id: 'cat_bike_service', name: 'Bike Service', subcategories: ['Maintenance', 'Repairs', 'Spares'], type: 'expense', color: '#475569', isDefault: true },
   { id: 'cat_fuel', name: 'Fuel', subcategories: ['Petrol', 'Diesel', 'EV Charging', 'FASTag'], type: 'expense', color: '#ca8a04', isDefault: true },
-  { id: 'cat_healthcare', name: 'Healthcare', subcategories: ['Pharmacy', 'Doctor Consultation', 'Diagnostics', 'Health Insurance'], type: 'expense', color: '#e11d48', isDefault: true },
+  { id: 'cat_miscellaneous', name: 'Miscellaneous', subcategories: ['General', 'One-off Expenses'], type: 'expense', color: '#64748b', isDefault: true },
+];
+
+export const DEFAULT_CATEGORIES: Category[] = [
+  ...FINTRACK_CORE_CATEGORIES,
+  { id: 'cat_shopping', name: 'Shopping', subcategories: ['Online Retail', 'Electronics', 'Home Goods'], type: 'expense', color: '#7c3aed', isDefault: true },
+  { id: 'cat_travel', name: 'Travel', subcategories: ['Cabs & Auto', 'Flights', 'Trains & Metro', 'Hotels'], type: 'expense', color: '#0369a1', isDefault: true },
+  { id: 'cat_bills', name: 'Bills', subcategories: ['Broadband & Wi-Fi', 'Mobile Recharge', 'Gas', 'DTH & Subscriptions'], type: 'expense', color: '#0d9488', isDefault: true },
+  { id: 'cat_rent', name: 'Rent', subcategories: ['House Rent', 'Maintenance', 'Security Deposit'], type: 'expense', color: '#a16207', isDefault: true },
+  { id: 'cat_healthcare', name: 'Healthcare', subcategories: ['Pharmacy', 'Doctor Consultation', 'Diagnostics', 'Health Insurance'], type: 'expense', color: '#f43f5e', isDefault: true },
   { id: 'cat_education', name: 'Education', subcategories: ['Courses', 'Books', 'Tuition Fees', 'Certifications'], type: 'expense', color: '#4f46e5', isDefault: true },
   { id: 'cat_personal', name: 'Personal', subcategories: ['Grooming', 'Fitness', 'Gifts', 'Peer Transfers'], type: 'both', color: '#db2777', isDefault: true },
   { id: 'cat_family', name: 'Family', subcategories: ['Parents Support', 'Household', 'Family Transfers'], type: 'both', color: '#0891b2', isDefault: true },
-  { id: 'cat_entertainment', name: 'Entertainment', subcategories: ['Movies', 'Streaming', 'Events', 'Gaming'], type: 'expense', color: '#9333ea', isDefault: true },
-  { id: 'cat_emi', name: 'EMI', subcategories: ['Home Loan', 'Car Loan', 'Personal Loan', 'Credit Card Bill'], type: 'expense', color: '#dc2626', isDefault: true },
   { id: 'cat_investment', name: 'Investment', subcategories: ['Mutual Funds / SIP', 'Stocks', 'Fixed Deposit', 'PPF / NPS', 'Gold'], type: 'both', color: '#059669', isDefault: true },
   { id: 'cat_salary', name: 'Salary', subcategories: ['Monthly Salary', 'Bonus', 'Reimbursement'], type: 'income', color: '#16a34a', isDefault: true },
   { id: 'cat_business', name: 'Business Income', subcategories: ['Freelance', 'Consulting', 'Client Invoice', 'Dividends & Interest'], type: 'income', color: '#15803d', isDefault: true },
@@ -125,7 +140,37 @@ export async function ensureDefaultCategories(): Promise<void> {
   const existingCount = await db.categories.count();
   if (existingCount === 0) {
     await db.categories.bulkPut(DEFAULT_CATEGORIES);
+    await db.appMeta.put({ key: 'finTrackCoreCategoriesSeeded', value: true });
+    return;
   }
+  await ensureFinTrackCategories();
+}
+
+/**
+ * Safely adds any missing finTrack core personal categories on existing IndexedDB
+ * installations without overwriting, resetting, or deleting user categories.
+ * Runs once (tracked via appMeta) so user edits or deletions are preserved afterwards.
+ */
+export async function ensureFinTrackCategories(): Promise<number> {
+  const alreadySeeded = await db.appMeta.get('finTrackCoreCategoriesSeeded');
+  if (alreadySeeded?.value === true) return 0;
+
+  const existing = await db.categories.toArray();
+  const existingIds = new Set(existing.map((c) => c.id));
+  const existingNames = new Set(existing.map((c) => c.name.trim().toLowerCase()));
+
+  const toAdd = FINTRACK_CORE_CATEGORIES.filter(
+    (cat) => !existingIds.has(cat.id) && !existingNames.has(cat.name.trim().toLowerCase())
+  );
+
+  await db.transaction('rw', [db.categories, db.appMeta], async () => {
+    if (toAdd.length > 0) {
+      await db.categories.bulkPut(toAdd);
+    }
+    await db.appMeta.put({ key: 'finTrackCoreCategoriesSeeded', value: true });
+  });
+
+  return toAdd.length;
 }
 
 export async function getAppMode(): Promise<'demo' | 'live'> {

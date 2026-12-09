@@ -229,4 +229,46 @@ test('6. Multi-currency formatting supports INR and future currencies cleanly', 
   assert.equal(formatCompactCurrencyAmount(1500000, 'USD'), '$1.50M');
 });
 
+test('Category-wise amount distribution works independently of financial classification', () => {
+  const ranges = createDefaultAmountRanges('INR');
+  const txs: Transaction[] = [
+    makeTx({
+      id: 'c1',
+      debit: 500,
+      categoryId: 'cat_food',
+      classification: 'actual_expense',
+    }),
+    makeTx({
+      id: 'c2',
+      debit: 25000,
+      categoryId: 'cat_lending',
+      classification: 'money_lent', // Non-expense classification still segmented purely by amount!
+    }),
+    makeTx({
+      id: 'c3',
+      credit: 75000,
+      categoryId: 'cat_lending',
+      classification: 'loan_principal_recovered',
+    }),
+  ];
+
+  const result = computeAmountSegmentationAnalytics(txs, ranges, {
+    currencyCode: 'INR',
+    categories: [
+      { id: 'cat_food', name: 'Food', subcategories: [], type: 'expense', color: '#f97316', isDefault: true },
+      { id: 'cat_lending', name: 'Lending', subcategories: [], type: 'both', color: '#8b5cf6', isDefault: true },
+    ],
+  });
+
+  assert.equal(result.categoryBreakdown.length, 2);
+  const lendingCat = result.categoryBreakdown.find((c) => c.categoryId === 'cat_lending');
+  const foodCat = result.categoryBreakdown.find((c) => c.categoryId === 'cat_food');
+  assert.ok(lendingCat && foodCat);
+  assert.equal(lendingCat.categoryName, 'Lending');
+  assert.equal(lendingCat.totalCount, 2);
+  assert.equal(lendingCat.byRange['range_large']?.debitTotal, 25000);
+  assert.equal(lendingCat.byRange['range_very_large']?.creditTotal, 75000);
+  assert.equal(foodCat.byRange['range_small']?.debitTotal, 500);
+});
+
 console.log(`\nAll ${passed} amount segmentation tests passed!`);

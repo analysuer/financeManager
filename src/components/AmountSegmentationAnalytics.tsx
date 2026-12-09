@@ -6,6 +6,7 @@ import {
   ExternalLink,
   Search,
   SlidersHorizontal,
+  Tag,
   X,
 } from 'lucide-react';
 import {
@@ -67,6 +68,7 @@ interface SelectedSlice {
   rangeId: string;
   bankName?: string;
   month?: string;
+  categoryId?: string;
 }
 
 export function AmountSegmentationAnalytics({
@@ -82,6 +84,7 @@ export function AmountSegmentationAnalytics({
   const [overviewMetric, setOverviewMetric] = useState<'amount' | 'count'>('amount');
   const [bankMetric, setBankMetric] = useState<SplitMetric>('debit');
   const [monthlyMetric, setMonthlyMetric] = useState<SplitMetric>('debit');
+  const [categoryMetric, setCategoryMetric] = useState<SplitMetric>('debit');
   const [selectedSlice, setSelectedSlice] = useState<SelectedSlice | null>(null);
   const [historyDirection, setHistoryDirection] = useState<'all' | 'debit' | 'credit'>('all');
   const [historySearch, setHistorySearch] = useState('');
@@ -96,8 +99,9 @@ export function AmountSegmentationAnalytics({
       computeAmountSegmentationAnalytics(transactions, amountConfig.ranges, {
         includeInternalTransfers: includeTransfers,
         currencyCode: currency,
+        categories,
       }),
-    [transactions, amountConfig.ranges, includeTransfers, currency]
+    [transactions, amountConfig.ranges, includeTransfers, currency, categories]
   );
 
   // Debit vs Credit comparison chart data per range
@@ -172,6 +176,9 @@ export function AmountSegmentationAnalytics({
     if (selectedSlice.month) {
       list = list.filter((t) => t.date.startsWith(selectedSlice.month!));
     }
+    if (selectedSlice.categoryId) {
+      list = list.filter((t) => (t.categoryId || 'uncategorized') === selectedSlice.categoryId);
+    }
     if (historyDirection === 'debit') {
       list = list.filter((t) => t.debit > 0);
     } else if (historyDirection === 'credit') {
@@ -209,8 +216,13 @@ export function AmountSegmentationAnalytics({
     return { debitCount, debitTotal, creditCount, creditTotal };
   }, [activeTransactions]);
 
-  const selectRange = (rangeId: string, bankName?: string, month?: string) => {
-    setSelectedSlice({ rangeId, bankName, month });
+  const selectRange = (
+    rangeId: string,
+    bankName?: string,
+    month?: string,
+    categoryId?: string
+  ) => {
+    setSelectedSlice({ rangeId, bankName, month, categoryId });
     setHistoryDirection('all');
     setHistorySearch('');
   };
@@ -223,6 +235,9 @@ export function AmountSegmentationAnalytics({
     };
     if (selectedSlice.bankName) {
       partial.bankName = selectedSlice.bankName;
+    }
+    if (selectedSlice.categoryId) {
+      partial.categoryId = selectedSlice.categoryId;
     }
     if (selectedSlice.month) {
       const [y, m] = selectedSlice.month.split('-').map(Number);
@@ -362,6 +377,9 @@ export function AmountSegmentationAnalytics({
                   {activeBucket.rangeName}
                   {selectedSlice.bankName ? ` · ${selectedSlice.bankName}` : ''}
                   {selectedSlice.month ? ` · ${formatMonthLabel(selectedSlice.month)}` : ''}
+                  {selectedSlice.categoryId
+                    ? ` · ${categoryMap.get(selectedSlice.categoryId)?.name || (selectedSlice.categoryId === 'uncategorized' ? 'Uncategorized' : selectedSlice.categoryId)}`
+                    : ''}
                 </CardTitle>
                 <span className="font-mono text-xs text-muted-foreground">
                   ({activeBucket.boundsLabel})
@@ -1060,6 +1078,141 @@ export function AmountSegmentationAnalytics({
                 </table>
               </div>
             </>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Category-wise Amount Distribution (Independent of Transaction Classification) */}
+      <Card>
+        <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <div className="flex items-center gap-2">
+              <Tag className="h-4 w-4 text-muted-foreground" />
+              <CardTitle>Category-wise Amount Distribution</CardTitle>
+            </div>
+            <CardDescription>
+              How transaction amounts are distributed across categories · independent of financial classification
+            </CardDescription>
+          </div>
+          <div className="inline-flex rounded-md border border-border bg-secondary/40 p-0.5 text-xs">
+            {(
+              [
+                { id: 'debit', label: 'Debits' },
+                { id: 'credit', label: 'Credits' },
+                { id: 'count', label: 'Count' },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setCategoryMetric(opt.id)}
+                className={`rounded px-2.5 py-1 transition-colors cursor-pointer ${
+                  categoryMetric === opt.id
+                    ? 'bg-card font-medium text-foreground'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </CardHeader>
+        <CardContent>
+          {analytics.categoryBreakdown.length === 0 ? (
+            <div className="py-8 text-center text-sm text-muted-foreground">
+              No categorized transaction data available.
+            </div>
+          ) : (
+            <div className="overflow-x-auto rounded-md border border-border">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-border bg-secondary/50 text-muted-foreground">
+                  <tr>
+                    <th className="px-3 py-2 font-medium">Category</th>
+                    {analytics.buckets.map((b) => (
+                      <th key={b.rangeId} className="whitespace-nowrap px-3 py-2 text-right font-medium">
+                        <span
+                          className="mr-1.5 inline-block h-2 w-2 rounded-full"
+                          style={{ backgroundColor: b.color }}
+                        />
+                        {b.shortName}
+                      </th>
+                    ))}
+                    <th className="whitespace-nowrap px-3 py-2 text-right font-medium">
+                      {categoryMetric === 'debit'
+                        ? 'Total Debit'
+                        : categoryMetric === 'credit'
+                          ? 'Total Credit'
+                          : 'Total Txns'}
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border">
+                  {analytics.categoryBreakdown.map((cat) => (
+                    <tr key={cat.categoryId} className="hover:bg-secondary/20">
+                      <td className="whitespace-nowrap px-3 py-2 font-medium text-foreground">
+                        <span
+                          className="mr-2 inline-block h-2 w-2 rounded-xs"
+                          style={{ backgroundColor: cat.color }}
+                        />
+                        {cat.categoryName}
+                      </td>
+                      {analytics.buckets.map((b) => {
+                        const cell = cat.byRange[b.rangeId];
+                        const val = cell
+                          ? categoryMetric === 'debit'
+                            ? cell.debitTotal
+                            : categoryMetric === 'credit'
+                              ? cell.creditTotal
+                              : cell.totalCount
+                          : 0;
+                        const subCount = cell
+                          ? categoryMetric === 'debit'
+                            ? cell.debitCount
+                            : categoryMetric === 'credit'
+                              ? cell.creditCount
+                              : cell.totalCount
+                          : 0;
+                        return (
+                          <td
+                            key={b.rangeId}
+                            className="whitespace-nowrap px-3 py-2 text-right font-mono tabular-nums"
+                          >
+                            {val > 0 ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  selectRange(b.rangeId, undefined, undefined, cat.categoryId)
+                                }
+                                className="text-right hover:underline cursor-pointer"
+                                title={`View ${b.rangeName} transactions in ${cat.categoryName}`}
+                              >
+                                <div className="font-medium text-foreground">
+                                  {categoryMetric === 'count' ? val : formatAmt(val, false)}
+                                </div>
+                                {categoryMetric !== 'count' && (
+                                  <div className="text-[10px] text-muted-foreground">
+                                    {subCount} txn{subCount === 1 ? '' : 's'}
+                                  </div>
+                                )}
+                              </button>
+                            ) : (
+                              <span className="text-muted-foreground/50">—</span>
+                            )}
+                          </td>
+                        );
+                      })}
+                      <td className="whitespace-nowrap px-3 py-2 text-right font-mono font-semibold tabular-nums text-foreground">
+                        {categoryMetric === 'debit'
+                          ? formatAmt(cat.totalDebit, false)
+                          : categoryMetric === 'credit'
+                            ? formatAmt(cat.totalCredit, false)
+                            : cat.totalCount.toLocaleString('en-IN')}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           )}
         </CardContent>
       </Card>

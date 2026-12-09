@@ -21,10 +21,10 @@ export default defineConfig(() => {
         ],
         manifest: {
           id: '/',
-          name: 'BankLens — Multi-Bank Statement Analyzer',
-          short_name: 'BankLens',
+          name: 'finTrack — Personal Finance & Money Reconciliation',
+          short_name: 'finTrack',
           description:
-            'Local-first multi-bank statement analyzer with offline PDF, Excel, and CSV import, smart categorization, people & merchant tracking, and internal transfer detection.',
+            'Local-first personal finance management, multi-bank statement tracking, lending and investment ledger, and money reconciliation for India (INR).',
           start_url: '/',
           scope: '/',
           display: 'standalone',

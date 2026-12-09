@@ -591,6 +591,15 @@ export function analyzeBulkDuplicates(
           row.balance !== undefined &&
           hit.balance !== undefined &&
           Math.abs(row.balance - hit.balance) < 0.01;
+        const bothHaveDifferentBalances =
+          row.balance !== undefined &&
+          hit.balance !== undefined &&
+          Math.abs(row.balance - hit.balance) >= 0.01;
+
+        // Two distinct running balances AND distinct narrations on the same day prove two legitimate separate transactions
+        if (bothHaveDifferentBalances && !sameNarration) {
+          continue;
+        }
 
         if (sameNarration && sameBalance) {
           assessment = {
@@ -662,6 +671,9 @@ export function analyzeBulkDuplicates(
           if (scope === 'within_file' && bothHaveDifferentBalances) {
             continue;
           }
+          if (scope === 'across_files' && bothHaveDifferentBalances && !sameNarration) {
+            continue;
+          }
 
           if (scope === 'across_files' && sameNarration && sameBalance) {
             assessment = {
@@ -729,3 +741,46 @@ export function analyzeBulkDuplicates(
 
   return results;
 }
+
+/**
+ * Pure bounded-concurrency batch runner with strict per-item failure isolation.
+ * Guarantees that a thrown error or rejection in one file NEVER aborts or discards
+ * valid results from sibling files in the same batch.
+ */
+export async function runIsolatedBulkBatch<TItem, TResult>(
+  items: TItem[],
+  workerFn: (item: TItem, index: number) => Promise<TResult>,
+  onError: (item: TItem, error: unknown, index: number) => TResult,
+  options?: {
+    concurrency?: number;
+    onItemComplete?: (result: TResult, index: number) => void;
+    yieldBetweenItems?: boolean;
+  }
+): Promise<TResult[]> {
+  if (items.length === 0) return [];
+  const concurrency = Math.max(1, Math.min(options?.concurrency ?? 2, 4, items.length));
+  const results = new Array<TResult>(items.length);
+  let cursor = 0;
+
+  const runWorker = async () => {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      const current = items[idx];
+      let outcome: TResult;
+      try {
+        outcome = await workerFn(current, idx);
+      } catch (err) {
+        outcome = onError(current, err, idx);
+      }
+      results[idx] = outcome;
+      options?.onItemComplete?.(outcome, idx);
+      if (options?.yieldBetweenItems) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+  return results;
+}
+

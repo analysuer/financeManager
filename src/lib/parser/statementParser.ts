@@ -8,9 +8,11 @@ import {
   computeBalanceReconciliation,
   detectBalanceMarkerRole,
   detectBankFromPdfLines,
+  detectBankWithEvidence,
   detectHeaderRowIndex,
   detectPdfVisualColumns,
   detectPerPageColumnGeometry,
+  evaluateOcrFallbackResult,
   generateSampleBankCsv,
   inferColumnMapping,
   isNonTransactionRole,
@@ -25,8 +27,10 @@ import {
   recomputePreviewDuplicates,
   reconcilePreviewRows,
   reconstructPdfPositionedLines,
+  type BankDetectionResult,
   type ColumnMapping,
   type ManualPdfParseResult,
+  type OcrFallbackEvaluationResult,
   type PdfColumnGeometry,
   type PdfExtractionResult,
   type PdfPositionedLine,
@@ -50,9 +54,11 @@ export {
   computeBalanceReconciliation,
   detectBalanceMarkerRole,
   detectBankFromPdfLines,
+  detectBankWithEvidence,
   detectHeaderRowIndex,
   detectPdfVisualColumns,
   detectPerPageColumnGeometry,
+  evaluateOcrFallbackResult,
   generateSampleBankCsv,
   inferColumnMapping,
   isNonTransactionRole,
@@ -69,8 +75,10 @@ export {
   reconstructPdfPositionedLines,
 };
 export type {
+  BankDetectionResult,
   ColumnMapping,
   ManualPdfParseResult,
+  OcrFallbackEvaluationResult,
   PdfColumnGeometry,
   PdfExtractionResult,
   PdfPositionedLine,
@@ -89,6 +97,8 @@ function createEmptyPdfDiagnostics(
     rawLinesExtracted?: number;
     ocrPagesProcessed?: number;
     ocrAverageConfidence?: number;
+    ocrStatus?: ExtractionDiagnostics['ocrStatus'];
+    ocrFallbackError?: string;
   }
 ): ExtractionDiagnostics {
   return {
@@ -96,6 +106,8 @@ function createEmptyPdfDiagnostics(
     extractionMethod: options?.extractionMethod ?? 'digital_text',
     detectedBank: bankHint,
     strategyUsed: 'None (Extraction Stopped)',
+    ocrStatus: options?.ocrStatus,
+    ocrFallbackError: options?.ocrFallbackError,
     totalPages: pageCount,
     pagesProcessed: options?.pagesProcessed ?? 0,
     rawLinesExtracted: options?.rawLinesExtracted ?? 0,
@@ -241,7 +253,7 @@ export async function parsePdfFile(
 
     if (isScannedLikely) {
       const warning =
-        'This PDF appears to be a scanned image with no selectable text layer. BankLens never fabricates transactions. Run Local Browser OCR below or export a CSV/Excel statement from your bank.';
+        'This PDF appears to be a scanned image with no selectable text layer. finTrack never fabricates transactions or treats unreadable PDFs as empty statements. Run Local Browser OCR below or export a CSV/Excel statement from your bank.';
       return {
         fileType: 'pdf',
         pageCount,
@@ -256,6 +268,7 @@ export async function parsePdfFile(
           extractionMethod: 'digital_text',
           pagesProcessed: 0,
           rawLinesExtracted: rawLines.length,
+          ocrStatus: 'recommended',
         }),
         warning,
       };
@@ -277,6 +290,7 @@ export async function parsePdfFile(
     });
 
     if (hasScannedPages) {
+      diagnostics.ocrStatus = 'recommended';
       diagnostics.parsingErrors.push(
         `Scanned/image-only pages detected without selectable text: page${
           scannedPageNumbers.length === 1 ? '' : 's'
@@ -471,6 +485,25 @@ export async function runLocalPdfOcr(
     };
   }
 
+  // Compute original digital baseline BEFORE OCR so failures or blank OCR output
+  // never wipe out already-extracted digital rows or diagnostics.
+  const digitalLines = reconstructPdfPositionedLines(digitalRawPages);
+  const digitalBaseline =
+    digitalLines.length > 0
+      ? parsePdfPositionedLines(
+          digitalLines,
+          accountId,
+          existingHashes,
+          bankPresetHint,
+          pdf.numPages,
+          {
+            forceBankStrategy,
+            pagesProcessed: digitalRawPages.length,
+            extractionMethod: 'digital_text',
+          }
+        )
+      : undefined;
+
   const pagesToOcr = scannedPageNums.slice(0, MAX_OCR_SCANNED_PAGES);
   const skippedScannedCount = scannedPageNums.length - pagesToOcr.length;
 
@@ -481,13 +514,14 @@ export async function runLocalPdfOcr(
     12
   );
 
-  const Tesseract = await import('tesseract.js');
-  let worker: Awaited<ReturnType<typeof Tesseract.createWorker>> | null = null;
+  let worker: Awaited<ReturnType<typeof import('tesseract.js')['createWorker']>> | null = null;
   const ocrPositionedLines: PdfPositionedLine[] = [];
   const lineConfidences: number[] = [];
   let ocrPagesProcessed = 0;
+  let ocrErrorMessage: string | undefined;
 
   try {
+    const Tesseract = await import('tesseract.js');
     try {
       worker = await Tesseract.createWorker('eng');
       await worker.setParameters({
@@ -585,6 +619,9 @@ export async function runLocalPdfOcr(
       canvas.width = 0;
       canvas.height = 0;
     }
+  } catch (err) {
+    ocrErrorMessage =
+      err instanceof Error ? err.message : 'Unexpected browser OCR engine error.';
   } finally {
     if (worker) {
       try {
@@ -595,44 +632,26 @@ export async function runLocalPdfOcr(
     }
   }
 
-  onProgress?.('Parsing extracted statement rows...', 96);
+  onProgress?.('Evaluating extracted statement rows...', 96);
 
-  const digitalLines = reconstructPdfPositionedLines(digitalRawPages);
-  const combinedLines = [...digitalLines, ...ocrPositionedLines].sort((a, b) => {
-    if (a.pageNum !== b.pageNum) return a.pageNum - b.pageNum;
-    return b.y - a.y;
-  });
-
-  const extractionMethod: 'hybrid_ocr' | 'ocr' =
-    digitalRawPages.length > 0 ? 'hybrid_ocr' : 'ocr';
-  const totalPagesProcessed = digitalRawPages.length + ocrPagesProcessed;
   const ocrAverageConfidence =
     lineConfidences.length > 0
       ? Math.round(lineConfidences.reduce((s, c) => s + c, 0) / lineConfidences.length)
       : undefined;
 
-  if (combinedLines.length === 0) {
-    const emptyReason =
-      'Local OCR produced no usable text from the scanned PDF pages. Verify scan legibility or export a digital PDF, Excel, or CSV statement from your bank.';
-    return {
-      fileType: 'pdf',
-      pageCount: pdf.numPages,
-      extractedTextChars: 0,
-      isScannedLikely: true,
-      hasScannedPages: true,
-      scannedPageNumbers: scannedPageNums,
-      rawLines: [],
-      parsedRows: [],
-      diagnostics: createEmptyPdfDiagnostics(bankPresetHint || 'GENERIC', pdf.numPages, emptyReason, {
-        extractionMethod,
-        pagesProcessed: totalPagesProcessed,
-        rawLinesExtracted: 0,
-        ocrPagesProcessed,
-        ocrAverageConfidence,
-      }),
-      warning: emptyReason,
-    };
-  }
+  const evaluated = evaluateOcrFallbackResult({
+    digitalBaseline,
+    digitalLines,
+    ocrLines: ocrPositionedLines,
+    ocrPagesProcessed,
+    ocrAverageConfidence,
+    ocrError: ocrErrorMessage,
+    totalPages: pdf.numPages,
+    accountId,
+    existingHashes,
+    bankHint: bankPresetHint,
+    forceBankStrategy,
+  });
 
   const {
     rows: parsedRows,
@@ -643,20 +662,7 @@ export async function runLocalPdfOcr(
     positionedLines,
     visualColumns,
     perPageGeometry,
-  } = parsePdfPositionedLines(
-    combinedLines,
-    accountId,
-    existingHashes,
-    bankPresetHint,
-    pdf.numPages,
-    {
-      forceBankStrategy,
-      pagesProcessed: totalPagesProcessed,
-      extractionMethod,
-      ocrPagesProcessed,
-      ocrAverageConfidence,
-    }
-  );
+  } = evaluated.parsed;
 
   if (skippedScannedCount > 0) {
     diagnostics.parsingErrors.push(
@@ -666,33 +672,19 @@ export async function runLocalPdfOcr(
     );
   }
 
-  const uncertainCount = parsedRows.filter((r) => r.isUncertainOcr).length;
-  let warning: string | undefined;
-  if (parsedRows.length === 0) {
-    warning =
-      'Local OCR completed, but no valid date-and-amount transaction rows could be reliably recognized. Inspect PDF Debug Mode below, try selecting your bank parser manually, or upload a CSV/Excel statement.';
-  } else if (uncertainCount > 0) {
-    warning = `OCR extracted ${parsedRows.length} row${
-      parsedRows.length === 1 ? '' : 's'
-    } (avg confidence ${ocrAverageConfidence ?? 0}%). ${uncertainCount} low-confidence row${
-      uncertainCount === 1 ? ' was' : 's were'
-    } deselected for manual review before importing.`;
-  } else {
-    warning = `Local ${
-      extractionMethod === 'hybrid_ocr' ? 'Hybrid OCR' : 'OCR'
-    } completed across ${totalPagesProcessed} page${
-      totalPagesProcessed === 1 ? '' : 's'
-    } (OCR avg confidence ${ocrAverageConfidence ?? 0}%). Verify amounts and dates before importing.`;
-  }
-
   return {
     fileType: 'pdf',
     pageCount: pdf.numPages,
     extractedTextChars: totalChars,
-    isScannedLikely: false,
-    hasScannedPages: skippedScannedCount > 0,
-    scannedPageNumbers: skippedScannedCount > 0 ? scannedPageNums.slice(MAX_OCR_SCANNED_PAGES) : [],
-    rawLines: combinedLines.map((l) => l.text),
+    isScannedLikely: evaluated.status !== 'succeeded' && digitalRawPages.length === 0,
+    hasScannedPages: evaluated.status !== 'succeeded' || skippedScannedCount > 0,
+    scannedPageNumbers:
+      evaluated.status !== 'succeeded'
+        ? scannedPageNums
+        : skippedScannedCount > 0
+          ? scannedPageNums.slice(MAX_OCR_SCANNED_PAGES)
+          : [],
+    rawLines: positionedLines.map((l) => l.text),
     positionedLines,
     visualColumns,
     perPageGeometry,
@@ -701,7 +693,7 @@ export async function runLocalPdfOcr(
     openingBalance,
     closingBalance,
     diagnostics,
-    warning,
+    warning: evaluated.warning,
   };
 }
 

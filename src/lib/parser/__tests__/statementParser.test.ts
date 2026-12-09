@@ -4,7 +4,9 @@ import {
   buildPreviewRowsFromTabularWithDiagnostics,
   detectBalanceMarkerRole,
   detectBankFromPdfLines,
+  detectBankWithEvidence,
   detectPdfVisualColumns,
+  evaluateOcrFallbackResult,
   inferColumnMapping,
   isNonTransactionRole,
   isUsableOcrLine,
@@ -1987,6 +1989,602 @@ test('reconstructPdfPositionedLines does not fuse complete month-name dates into
   assert.equal(reconstructed[0].items[0].str, "01 Sep '26");
   assert.equal(reconstructed[0].items[1].str, 'UPI-Debit-Shop');
   assert.equal(reconstructed[0].items[2].str, '-₹500.00');
+});
+
+// ---------------------------------------------------------------------------
+// 25. Opening, Closing, Available & Summary Balance Exclusion + Skipped-Row Reasons
+// ---------------------------------------------------------------------------
+test('Excludes Opening, Closing, Available, Ledger, MOD & Total summary rows while preserving real bank fees', () => {
+  // Verify marker classifier directly
+  assert.equal(detectBalanceMarkerRole('Opening Balance B/F').role, 'opening_balance');
+  assert.equal(detectBalanceMarkerRole('Closing Balance C/F').role, 'closing_balance');
+  assert.equal(detectBalanceMarkerRole('Effective Available Balance').role, 'excluded_header_footer');
+  assert.equal(detectBalanceMarkerRole('Available Balance').role, 'excluded_header_footer');
+  assert.equal(detectBalanceMarkerRole('Ledger Balance').role, 'excluded_header_footer');
+  assert.equal(detectBalanceMarkerRole('MOD Balance').role, 'excluded_header_footer');
+  assert.equal(detectBalanceMarkerRole('Transaction Total').role, 'excluded_header_footer');
+  assert.equal(isNonTransactionRole(detectBalanceMarkerRole('Available Balance').role), true);
+  // Genuine bank fee containing "Balance" must remain an ordinary transaction!
+  assert.equal(detectBalanceMarkerRole('Minimum Balance Charge Q3').role, 'transaction');
+
+  const lines: PdfPositionedLine[] = [
+    makeLine(1, 780, [{ x: 30, str: 'HDFC BANK LTD - ACCOUNT STATEMENT' }]),
+    makeLine(1, 750, [
+      { x: 30, str: 'Date' },
+      { x: 100, str: 'Narration' },
+      { x: 360, str: 'Withdrawal Amt.' },
+      { x: 440, str: 'Deposit Amt.' },
+      { x: 520, str: 'Closing Balance' },
+    ]),
+    makeLine(1, 720, [
+      { x: 30, str: '01/10/2026' },
+      { x: 100, str: 'Opening Balance' },
+      { x: 520, str: '25,000.00' },
+    ]),
+    makeLine(1, 695, [
+      { x: 30, str: '02/10/2026' },
+      { x: 100, str: 'UPI-SWIGGY-ORDER-8811' },
+      { x: 360, str: '450.00' },
+      { x: 520, str: '24,550.00' },
+    ]),
+    makeLine(1, 670, [
+      { x: 30, str: '03/10/2026' },
+      { x: 100, str: 'Minimum Balance Charge' },
+      { x: 360, str: '150.00' },
+      { x: 520, str: '24,400.00' },
+    ]),
+    makeLine(1, 645, [
+      { x: 30, str: '04/10/2026' },
+      { x: 100, str: 'NEFT CR SALARY ACME CORP' },
+      { x: 440, str: '50,000.00' },
+      { x: 520, str: '74,400.00' },
+    ]),
+    makeLine(1, 615, [
+      { x: 30, str: 'Available Balance' },
+      { x: 520, str: '74,400.00' },
+    ]),
+    makeLine(1, 595, [
+      { x: 30, str: 'Ledger Balance' },
+      { x: 520, str: '74,400.00' },
+    ]),
+    makeLine(1, 575, [
+      { x: 30, str: 'Closing Balance' },
+      { x: 520, str: '74,400.00' },
+    ]),
+    makeLine(1, 555, [
+      { x: 30, str: 'Total Debits 600.00 Total Credits 50,000.00' },
+    ]),
+  ];
+
+  const res = parsePdfPositionedLines(lines, 'acc_hdfc_summary', new Set(), undefined, 1);
+  const ordinaryTx = res.rows.filter((r) => !isNonTransactionRole(r.rowRole));
+
+  assert.equal(ordinaryTx.length, 3);
+  assert.equal(ordinaryTx[0].debit, 450);
+  assert.equal(ordinaryTx[1].originalNarration.includes('Minimum Balance Charge'), true);
+  assert.equal(ordinaryTx[1].debit, 150);
+  assert.equal(ordinaryTx[2].credit, 50000);
+
+  // Opening / closing / available / ledger / total must NOT be selected as ordinary transactions
+  const nonTxRows = res.rows.filter((r) => isNonTransactionRole(r.rowRole));
+  for (const r of nonTxRows) {
+    assert.equal(r.selected, false);
+    assert.equal(r.debit, 0);
+    assert.equal(r.credit, 0);
+  }
+
+  // Reconciliation & skipped-row reason diagnostics must be populated
+  assert.equal(res.openingBalance, 25000);
+  assert.equal(res.closingBalance, 74400);
+  assert.equal(res.diagnostics.balanceReconciliation.status, 'matched');
+  assert.ok((res.diagnostics.skippedRowDetails?.length || 0) > 0);
+  assert.ok(res.diagnostics.skippedReasonCounts);
+});
+
+// ---------------------------------------------------------------------------
+// 26. Incorrect Bank Strategy Selection Warning & Unknown Generic Layout Guidance
+// ---------------------------------------------------------------------------
+test('Flags strategyMismatchWarning when manual bank strategy conflicts with detected statement content', () => {
+  const sliceLines: PdfPositionedLine[] = [
+    makeLine(1, 790, [{ x: 30, str: 'slice small finance bank (NESFB) Account Statement' }]),
+    makeLine(1, 760, [
+      { x: 30, str: 'Date' },
+      { x: 100, str: 'Description' },
+      { x: 320, str: 'Ref No.' },
+      { x: 430, str: 'Amount' },
+      { x: 510, str: 'Balance' },
+    ]),
+    makeLine(1, 730, [
+      { x: 30, str: "01 Sep '26" },
+      { x: 100, str: 'UPI-Debit-Mayank' },
+      { x: 320, str: '624454175813' },
+      { x: 430, str: '-₹1,200.00' },
+      { x: 510, str: '₹8,800.00' },
+    ]),
+  ];
+
+  // Auto-detection must identify SLICE with high confidence
+  const evidence = detectBankWithEvidence(sliceLines);
+  assert.equal(evidence.detectedBank, 'SLICE');
+  assert.equal(evidence.confidence, 'high');
+
+  // Forcing HDFC on a Slice statement must emit strategyMismatchWarning
+  const forcedRes = parsePdfPositionedLines(sliceLines, 'acc_mismatch', new Set(), 'HDFC', 1, {
+    forceBankStrategy: true,
+  });
+  assert.equal(forcedRes.diagnostics.detectedBank, 'HDFC');
+  assert.ok(forcedRes.diagnostics.strategyMismatchWarning);
+  assert.ok(forcedRes.diagnostics.strategyMismatchWarning.includes('SLICE'));
+  assert.ok(
+    forcedRes.diagnostics.parsingErrors.some(
+      (e) => e.includes('conflicts with detected statement header') && e.includes('SLICE')
+    )
+  );
+
+  // Unknown GENERIC layout with balance mismatch recommends Visual PDF Debugger / Manual Column Mapping
+  const unknownLines: PdfPositionedLine[] = [
+    makeLine(1, 780, [{ x: 30, str: 'REGIONAL CO-OP CREDIT SOCIETY STATEMENT' }]),
+    makeLine(1, 740, [
+      { x: 30, str: '01/10/2026' },
+      { x: 100, str: 'CASH DEPOSIT COUNTER' },
+      { x: 400, str: '5,000.00' },
+      { x: 500, str: '15,000.00' },
+    ]),
+    makeLine(1, 710, [
+      { x: 30, str: '02/10/2026' },
+      { x: 100, str: 'UNKNOWN FEE ADJUSTMENT' },
+      { x: 400, str: '500.00' },
+      { x: 500, str: '12,000.00' }, // Deliberate running balance mismatch
+    ]),
+  ];
+  const genericRes = parsePdfPositionedLines(unknownLines, 'acc_generic', new Set(), undefined, 1);
+  assert.equal(genericRes.diagnostics.detectedBank, 'GENERIC');
+  assert.ok(
+    genericRes.diagnostics.parsingErrors.some(
+      (e) => e.includes('Visual PDF Debugger') || e.includes('Manual Column Mapping')
+    )
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 27. Synthetic Multi-Page Axis Bank (Combined Amount + DR|CR + Branch Name)
+// ---------------------------------------------------------------------------
+test('Synthetic Axis Bank multi-page statement with Amount(INR), DR|CR indicator, and Branch Name column', () => {
+  const lines: PdfPositionedLine[] = [
+    // Page 1
+    makeLine(1, 800, [{ x: 30, str: 'AXIS BANK LIMITED - STATEMENT OF ACCOUNT' }]),
+    makeLine(1, 770, [
+      { x: 30, str: 'Tran Date' },
+      { x: 95, str: 'Chq No' },
+      { x: 145, str: 'Particulars' },
+      { x: 345, str: 'Amount(INR)' },
+      { x: 415, str: 'DR|CR' },
+      { x: 460, str: 'Balance(INR)' },
+      { x: 535, str: 'Branch Name' },
+    ]),
+    makeLine(1, 740, [
+      { x: 30, str: '01-10-2026' },
+      { x: 145, str: 'OPENING BALANCE' },
+      { x: 460, str: '40,000.00' },
+    ]),
+    makeLine(1, 715, [
+      { x: 30, str: '03-10-2026' },
+      { x: 145, str: 'UPI/P2M/627610011223/ZOMATO MEDIA' },
+      { x: 345, str: '620.00' },
+      { x: 415, str: 'DR' },
+      { x: 460, str: '39,380.00' },
+      { x: 535, str: 'MUMBAI MAIN' },
+    ]),
+    makeLine(1, 690, [
+      { x: 30, str: '05-10-2026' },
+      { x: 145, str: 'IMPS/P2A/627800991122/CLIENT RETAINER' },
+      { x: 345, str: '12,000.00' },
+      { x: 415, str: 'CR' },
+      { x: 460, str: '51,380.00' },
+      { x: 535, str: 'MUMBAI MAIN' },
+    ]),
+    // Page 2 repeated header
+    makeLine(2, 770, [
+      { x: 30, str: 'Tran Date' },
+      { x: 95, str: 'Chq No' },
+      { x: 145, str: 'Particulars' },
+      { x: 345, str: 'Amount(INR)' },
+      { x: 415, str: 'DR|CR' },
+      { x: 460, str: 'Balance(INR)' },
+      { x: 535, str: 'Branch Name' },
+    ]),
+    makeLine(2, 740, [
+      { x: 30, str: '12-10-2026' },
+      { x: 145, str: 'NEFT/DR/AXIS00998877/LANDLORD RENT' },
+      { x: 345, str: '15,000.00' },
+      { x: 415, str: 'DR' },
+      { x: 460, str: '36,380.00' },
+      { x: 535, str: 'MUMBAI MAIN' },
+    ]),
+    makeLine(2, 700, [
+      { x: 30, str: 'CLOSING BALANCE' },
+      { x: 460, str: '36,380.00' },
+    ]),
+  ];
+
+  const res = parsePdfPositionedLines(lines, 'acc_axis_syn', new Set(), undefined, 2);
+  const tx = res.rows.filter((r) => !isNonTransactionRole(r.rowRole));
+
+  assert.equal(res.diagnostics.detectedBank, 'AXIS');
+  assert.equal(res.diagnostics.totalPages, 2);
+  assert.equal(tx.length, 3);
+  assert.equal(tx[0].debit, 620);
+  assert.equal(tx[0].credit, 0);
+  assert.equal(tx[0].balance, 39380);
+  assert.equal(tx[1].credit, 12000);
+  assert.equal(tx[1].debit, 0);
+  assert.equal(tx[1].balance, 51380);
+  assert.equal(tx[2].debit, 15000);
+  assert.equal(tx[2].balance, 36380);
+  assert.equal(res.diagnostics.balanceReconciliation.status, 'matched');
+});
+
+// ---------------------------------------------------------------------------
+// 28. Synthetic Multi-Page Bank of India (TO TRF / BY TRF / B/F / C/F & Reversed Columns)
+// ---------------------------------------------------------------------------
+test('Synthetic Bank of India multi-page statement with B/F, C/F and separate Debit/Credit columns', () => {
+  const lines: PdfPositionedLine[] = [
+    makeLine(1, 800, [{ x: 30, str: 'BANK OF INDIA - STAR CONNECT ACCOUNT STATEMENT' }]),
+    makeLine(1, 770, [
+      { x: 30, str: 'Txn Date' },
+      { x: 100, str: 'Description' },
+      { x: 360, str: 'Debit' },
+      { x: 435, str: 'Credit' },
+      { x: 510, str: 'Balance' },
+    ]),
+    makeLine(1, 740, [
+      { x: 30, str: '01/10/2026' },
+      { x: 100, str: 'B/F' },
+      { x: 510, str: '18,000.00' },
+    ]),
+    makeLine(1, 715, [
+      { x: 30, str: '04/10/2026' },
+      { x: 100, str: 'BY TRF NEFT SALARY DEPOSIT' },
+      { x: 360, str: '0.00' },
+      { x: 435, str: '32,000.00' },
+      { x: 510, str: '50,000.00' },
+    ]),
+    makeLine(1, 690, [
+      { x: 30, str: '06/10/2026' },
+      { x: 100, str: 'TO TRF UPI/627900112233/ELECTRICITY BILL' },
+      { x: 360, str: '2,400.00' },
+      { x: 435, str: '0.00' },
+      { x: 510, str: '47,600.00' },
+    ]),
+    makeLine(2, 770, [
+      { x: 30, str: 'Txn Date' },
+      { x: 100, str: 'Description' },
+      { x: 360, str: 'Debit' },
+      { x: 435, str: 'Credit' },
+      { x: 510, str: 'Balance' },
+    ]),
+    makeLine(2, 740, [
+      { x: 30, str: '10/10/2026' },
+      { x: 100, str: 'TO TRF IMPS/628344556677/RAHUL KUMAR' },
+      { x: 360, str: '7,600.00' },
+      { x: 435, str: '0.00' },
+      { x: 510, str: '40,000.00' },
+    ]),
+    makeLine(2, 710, [
+      { x: 30, str: '31/10/2026' },
+      { x: 100, str: 'C/F' },
+      { x: 510, str: '40,000.00' },
+    ]),
+  ];
+
+  const res = parsePdfPositionedLines(lines, 'acc_boi_syn', new Set(), undefined, 2);
+  const tx = res.rows.filter((r) => !isNonTransactionRole(r.rowRole));
+
+  assert.equal(res.diagnostics.detectedBank, 'BOI');
+  assert.equal(tx.length, 3);
+  assert.equal(tx[0].credit, 32000);
+  assert.equal(tx[1].debit, 2400);
+  assert.equal(tx[2].debit, 7600);
+  assert.equal(res.openingBalance, 18000);
+  assert.equal(res.closingBalance, 40000);
+  assert.equal(res.diagnostics.balanceReconciliation.status, 'matched');
+});
+
+// ---------------------------------------------------------------------------
+// 29. Reversed Credit-Before-Debit Columns & Negative Amount Formats
+// ---------------------------------------------------------------------------
+test('Handles Credit-before-Debit column order and negative amount notations across PDF and CSV', () => {
+  // PDF with Credit column LEFT of Debit column
+  const pdfLines: PdfPositionedLine[] = [
+    makeLine(1, 780, [{ x: 30, str: 'GENERIC BANK STATEMENT' }]),
+    makeLine(1, 750, [
+      { x: 30, str: 'Date' },
+      { x: 100, str: 'Narration' },
+      { x: 350, str: 'Credit' },
+      { x: 430, str: 'Debit' },
+      { x: 510, str: 'Balance' },
+    ]),
+    makeLine(1, 720, [
+      { x: 30, str: '01/10/2026' },
+      { x: 100, str: 'BONUS PAYOUT' },
+      { x: 350, str: '10,000.00' },
+      { x: 430, str: '0.00' },
+      { x: 510, str: '20,000.00' },
+    ]),
+    makeLine(1, 695, [
+      { x: 30, str: '02/10/2026' },
+      { x: 100, str: 'ONLINE SHOPPING' },
+      { x: 350, str: '0.00' },
+      { x: 430, str: '2,500.00' },
+      { x: 510, str: '17,500.00' },
+    ]),
+  ];
+
+  const pdfRes = parsePdfPositionedLines(pdfLines, 'acc_rev_cols', new Set(), undefined, 1);
+  assert.equal(pdfRes.rows.length, 2);
+  assert.equal(pdfRes.rows[0].credit, 10000);
+  assert.equal(pdfRes.rows[0].debit, 0);
+  assert.equal(pdfRes.rows[1].debit, 2500);
+  assert.equal(pdfRes.rows[1].credit, 0);
+  assert.equal(pdfRes.diagnostics.balanceReconciliation.status, 'matched');
+
+  // CSV with mixed negative formats: -₹2,000, (1,550.00), 500.00-, - ₹ 750.25, ₹ (320.00)
+  const negCsv = [
+    'Date,Narration,Amount,Balance',
+    '01/10/2026,Opening Balance,,20000.00',
+    '02/10/2026,UPI AMAZON,"-₹2,000.00",18000.00',
+    '03/10/2026,RENT PARTIAL,"(1,550.00)",16450.00',
+    '04/10/2026,CAFE BILL,500.00-,15950.00',
+    '05/10/2026,FUEL STATION,"- ₹ 750.25",15199.75',
+    '06/10/2026,PHARMACY,"₹ (320.00)",14879.75',
+    '07/10/2026,INTEREST CREDIT,+120.25,15000.00',
+    '31/10/2026,Available Balance,,15000.00',
+  ].join('\n');
+
+  const tabular = parseCsvText(negCsv);
+  const mapping = inferColumnMapping(tabular.headers, 'GENERIC');
+  const res = buildPreviewRowsFromTabularWithDiagnostics({
+    rows: tabular.rows,
+    mapping,
+    accountId: 'acc_neg_csv',
+    existingHashes: new Set(),
+    fileType: 'csv',
+    bankPreset: 'GENERIC',
+  });
+
+  const tx = res.rows.filter((r) => !isNonTransactionRole(r.rowRole));
+  assert.equal(tx.length, 6);
+  assert.equal(tx[0].debit, 2000);
+  assert.equal(tx[1].debit, 1550);
+  assert.equal(tx[2].debit, 500);
+  assert.equal(tx[3].debit, 750.25);
+  assert.equal(tx[4].debit, 320);
+  assert.equal(tx[5].credit, 120.25);
+  assert.equal(res.diagnostics.balanceReconciliation.status, 'matched');
+  assert.ok(
+    (res.diagnostics.skippedRowDetails || []).some((s) => s.category === 'available_balance')
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 30. Running Balance Continuity Break & Missing / Unrecognized Row Capture
+// ---------------------------------------------------------------------------
+test('Detects missing transaction via running balance break and surfaces unrecognized rows without dropping silently', () => {
+  const lines: PdfPositionedLine[] = [
+    makeLine(1, 780, [{ x: 30, str: 'ICICI BANK STATEMENT' }]),
+    makeLine(1, 750, [
+      { x: 30, str: 'Date' },
+      { x: 100, str: 'Transaction Remarks' },
+      { x: 360, str: 'Withdrawal Amount' },
+      { x: 440, str: 'Deposit Amount' },
+      { x: 520, str: 'Balance' },
+    ]),
+    makeLine(1, 720, [
+      { x: 30, str: '01/10/2026' },
+      { x: 100, str: 'Opening Balance' },
+      { x: 520, str: '50,000.00' },
+    ]),
+    makeLine(1, 695, [
+      { x: 30, str: '02/10/2026' },
+      { x: 100, str: 'UPI/DR/111122223333/BLINKIT' },
+      { x: 360, str: '1,000.00' },
+      { x: 520, str: '49,000.00' },
+    ]),
+    // Corrupted / unparseable row (missing amount column due to PDF glitch) — must be surfaced in unrecognizedRows!
+    makeLine(1, 670, [
+      { x: 30, str: '03/10/2026' },
+      { x: 100, str: 'CORRUPTED ROW WITHOUT AMOUNT TOKEN' },
+    ]),
+    // Next row reflects a ₹4,000 debit that was missed on 03/10 -> running balance continuity breaks!
+    makeLine(1, 645, [
+      { x: 30, str: '04/10/2026' },
+      { x: 100, str: 'UPI/DR/444455556666/UBER' },
+      { x: 360, str: '500.00' },
+      { x: 520, str: '44,500.00' },
+    ]),
+    makeLine(1, 615, [
+      { x: 30, str: 'Closing Balance' },
+      { x: 520, str: '44,500.00' },
+    ]),
+  ];
+
+  const res = parsePdfPositionedLines(lines, 'acc_missing_row', new Set(), undefined, 1);
+
+  assert.equal(res.diagnostics.balanceReconciliation.status, 'mismatch');
+  assert.ok(res.diagnostics.balanceReconciliation.rowLevelMismatches >= 1);
+  assert.equal(Math.abs(res.diagnostics.balanceReconciliation.discrepancy || 0), 4000);
+  // Corrupted dated row must be captured in unrecognizedRows
+  assert.ok(
+    res.diagnostics.unrecognizedRows.some((u) =>
+      u.rawText.includes('CORRUPTED ROW WITHOUT AMOUNT TOKEN')
+    )
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 31. OCR Fallback: Hybrid Merge, Blank OCR Rejection & Digital Baseline Preservation
+// ---------------------------------------------------------------------------
+test('evaluateOcrFallbackResult merges hybrid OCR, rejects blank OCR, and preserves digital diagnostics on OCR failure', () => {
+  const digitalPage1Lines: PdfPositionedLine[] = [
+    makeLine(1, 780, [{ x: 30, str: 'STATE BANK OF INDIA STATEMENT' }]),
+    makeLine(1, 750, [
+      { x: 30, str: 'Txn Date' },
+      { x: 100, str: 'Description' },
+      { x: 360, str: 'Debit' },
+      { x: 440, str: 'Credit' },
+      { x: 520, str: 'Balance' },
+    ]),
+    makeLine(1, 720, [
+      { x: 30, str: '01/10/2026' },
+      { x: 100, str: 'BY TRANSFER SALARY' },
+      { x: 440, str: '20,000.00' },
+      { x: 520, str: '20,000.00' },
+    ]),
+  ];
+  const digitalBaseline = parsePdfPositionedLines(
+    digitalPage1Lines,
+    'acc_ocr_test',
+    new Set(),
+    'SBI',
+    2
+  );
+  assert.equal(digitalBaseline.rows.length, 1);
+
+  // Case A: Blank OCR on a fully scanned PDF (no digital lines) must NOT be treated as a valid empty statement
+  const blankScanned = evaluateOcrFallbackResult({
+    digitalLines: [],
+    ocrLines: [
+      { pageNum: 1, y: 700, text: '   ', items: [], ocrConfidence: 0 },
+      { pageNum: 1, y: 680, text: '...', items: [], ocrConfidence: 10 },
+    ],
+    ocrPagesProcessed: 1,
+    ocrAverageConfidence: 5,
+    totalPages: 1,
+    accountId: 'acc_ocr_test',
+    existingHashes: new Set(),
+  });
+  assert.equal(blankScanned.status, 'blank_output');
+  assert.equal(blankScanned.parsed.diagnostics.ocrStatus, 'blank_output');
+  assert.ok(blankScanned.warning.includes('never treated as a valid empty statement'));
+  assert.ok(blankScanned.parsed.diagnostics.ocrFallbackError);
+
+  // Case B: OCR engine failure on a hybrid PDF preserves original digital baseline rows & diagnostics
+  const failedHybrid = evaluateOcrFallbackResult({
+    digitalBaseline,
+    digitalLines: digitalPage1Lines,
+    ocrLines: [],
+    ocrPagesProcessed: 1,
+    ocrError: 'WASM worker out of memory',
+    totalPages: 2,
+    accountId: 'acc_ocr_test',
+    existingHashes: new Set(),
+    bankHint: 'SBI',
+  });
+  assert.equal(failedHybrid.status, 'failed');
+  assert.equal(failedHybrid.preservedDigitalDiagnostics, true);
+  assert.equal(failedHybrid.parsed.rows.length, 1);
+  assert.equal(failedHybrid.parsed.rows[0].credit, 20000);
+  assert.equal(failedHybrid.parsed.diagnostics.ocrStatus, 'failed');
+  assert.equal(failedHybrid.parsed.diagnostics.ocrFallbackError, 'WASM worker out of memory');
+
+  // Case C: Blank OCR output on a hybrid PDF preserves original digital baseline rows & diagnostics
+  const blankHybrid = evaluateOcrFallbackResult({
+    digitalBaseline,
+    digitalLines: digitalPage1Lines,
+    ocrLines: [],
+    ocrPagesProcessed: 1,
+    ocrAverageConfidence: 0,
+    totalPages: 2,
+    accountId: 'acc_ocr_test',
+    existingHashes: new Set(),
+    bankHint: 'SBI',
+  });
+  assert.equal(blankHybrid.status, 'blank_output');
+  assert.equal(blankHybrid.preservedDigitalDiagnostics, true);
+  assert.equal(blankHybrid.parsed.rows.length, 1);
+  assert.equal(blankHybrid.parsed.diagnostics.ocrStatus, 'blank_output');
+
+  // Case D: Valid OCR on page 2 merges cleanly with digital page 1 in hybrid_ocr mode
+  const ocrPage2Lines: PdfPositionedLine[] = [
+    {
+      pageNum: 2,
+      y: 720,
+      text: '02/10/2026 TO TRANSFER UPI SWIGGY 1,500.00 18,500.00',
+      items: [
+        { x: 30, width: 52, height: 9, str: '02/10/2026' },
+        { x: 100, width: 140, height: 9, str: 'TO TRANSFER UPI SWIGGY' },
+        { x: 360, width: 42, height: 9, str: '1,500.00' },
+        { x: 520, width: 46, height: 9, str: '18,500.00' },
+      ],
+      ocrConfidence: 88,
+    },
+  ];
+  const mergedHybrid = evaluateOcrFallbackResult({
+    digitalBaseline,
+    digitalLines: digitalPage1Lines,
+    ocrLines: ocrPage2Lines,
+    ocrPagesProcessed: 1,
+    ocrAverageConfidence: 88,
+    totalPages: 2,
+    accountId: 'acc_ocr_test',
+    existingHashes: new Set(),
+    bankHint: 'SBI',
+  });
+  assert.equal(mergedHybrid.status, 'succeeded');
+  assert.equal(mergedHybrid.parsed.diagnostics.extractionMethod, 'hybrid_ocr');
+  assert.equal(mergedHybrid.parsed.diagnostics.ocrStatus, 'succeeded');
+  assert.equal(mergedHybrid.parsed.rows.length, 2);
+  assert.equal(mergedHybrid.parsed.rows[0].credit, 20000);
+  assert.equal(mergedHybrid.parsed.rows[1].debit, 1500);
+  assert.equal(mergedHybrid.parsed.diagnostics.balanceReconciliation.status, 'matched');
+});
+
+// ---------------------------------------------------------------------------
+// 32. Excel (.xlsx) Import with Preamble Metadata, Summary Exclusion & Reconciliation
+// ---------------------------------------------------------------------------
+test('Synthetic Excel (.xlsx) statement parses header below preamble, reconciles balances, and logs skipped summary rows', () => {
+  const sheetRows = [
+    ['HDFC BANK LTD', '', '', '', '', ''],
+    ['Account Number: XXXXXXXX5544', '', '', '', '', ''],
+    ['Opening Balance: 10,000.00', '', '', '', '', ''],
+    ['Date', 'Narration', 'Chq./Ref.No.', 'Withdrawal Amt.', 'Deposit Amt.', 'Closing Balance'],
+    ['01/10/2026', 'NEFT CR FREELANCE INVOICE', 'NEFT990011', '', '25,000.00', '35,000.00'],
+    ['05/10/2026', 'UPI-BLINKIT GROCERIES', '627811223344', '1,250.00', '', '33,750.00'],
+    ['', 'Available Balance', '', '', '', '33,750.00'],
+    ['', 'Statement Summary Total', '', '1,250.00', '25,000.00', '33,750.00'],
+  ];
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.aoa_to_sheet(sheetRows);
+  XLSX.utils.book_append_sheet(wb, ws, 'Statement');
+  const buf = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+
+  const tabular = parseExcelBuffer(buf);
+  assert.equal(tabular.headerRowIndex, 3);
+  const mapping = inferColumnMapping(tabular.headers, 'HDFC');
+  const result = buildPreviewRowsFromTabularWithDiagnostics({
+    rows: tabular.rows,
+    mapping,
+    accountId: 'acc_xlsx_test',
+    existingHashes: new Set(),
+    fileType: 'xlsx',
+    bankPreset: 'HDFC',
+    printedOpeningBalance: 10000,
+    printedClosingBalance: 33750,
+  });
+
+  const tx = result.rows.filter((r) => !isNonTransactionRole(r.rowRole));
+  assert.equal(tx.length, 2);
+  assert.equal(tx[0].credit, 25000);
+  assert.equal(tx[0].referenceNo, 'NEFT990011');
+  assert.equal(tx[1].debit, 1250);
+  assert.equal(result.diagnostics.balanceReconciliation.status, 'matched');
+  assert.ok(
+    (result.diagnostics.skippedRowDetails || []).some((s) => s.category === 'available_balance')
+  );
+  assert.ok(
+    (result.diagnostics.skippedRowDetails || []).some((s) => s.category === 'summary')
+  );
+  assert.equal(result.diagnostics.detectedBank, 'HDFC');
 });
 
 async function run() {

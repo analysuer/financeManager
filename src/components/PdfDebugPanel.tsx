@@ -42,14 +42,24 @@ export function PdfDebugPanel({
   onPromoteUnrecognizedRow,
   onOpenManualMapper,
 }: PdfDebugPanelProps) {
-  const [activeTab, setActiveTab] = useState<'rows' | 'raw_text' | 'geometry'>('rows');
+  const [activeTab, setActiveTab] = useState<'rows' | 'rejected_skipped' | 'raw_text' | 'geometry'>('rows');
   const [pageFilter, setPageFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [showTokenCoords, setShowTokenCoords] = useState(true);
+  const [onlyFlaggedRows, setOnlyFlaggedRows] = useState(false);
 
   const positionedLines = useMemo(() => pdfResult.positionedLines || [], [pdfResult.positionedLines]);
   const visualColumns = useMemo(() => pdfResult.visualColumns || [], [pdfResult.visualColumns]);
   const perPageGeometry = useMemo(() => pdfResult.perPageGeometry || [], [pdfResult.perPageGeometry]);
+  const skippedDetails = useMemo(
+    () => diagnostics?.skippedRowDetails || [],
+    [diagnostics?.skippedRowDetails]
+  );
+  const skippedReasonEntries = useMemo(
+    () =>
+      Object.entries(diagnostics?.skippedReasonCounts || {}).sort((a, b) => b[1] - a[1]),
+    [diagnostics?.skippedReasonCounts]
+  );
 
   const pageNumbers = useMemo(() => {
     const set = new Set<number>();
@@ -63,10 +73,31 @@ export function PdfDebugPanel({
     return Array.from(set).sort((a, b) => a - b);
   }, [positionedLines, previewRows, pdfResult.pageCount]);
 
+  const flaggedRowCount = useMemo(
+    () =>
+      previewRows.filter(
+        (r) =>
+          r.validationErrors.length > 0 ||
+          r.needsManualReview ||
+          r.isUncertainOcr ||
+          r.reconciliation?.status === 'mismatch'
+      ).length,
+    [previewRows]
+  );
+
   const filteredRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return previewRows.filter((r) => {
       if (pageFilter !== 'all' && String(r.pageNum ?? '') !== pageFilter) return false;
+      if (
+        onlyFlaggedRows &&
+        r.validationErrors.length === 0 &&
+        !r.needsManualReview &&
+        !r.isUncertainOcr &&
+        r.reconciliation?.status !== 'mismatch'
+      ) {
+        return false;
+      }
       if (!q) return true;
       return (
         r.date.toLowerCase().includes(q) ||
@@ -75,7 +106,20 @@ export function PdfDebugPanel({
         (r.parserStrategy || '').toLowerCase().includes(q)
       );
     });
-  }, [previewRows, pageFilter, searchQuery]);
+  }, [previewRows, pageFilter, searchQuery, onlyFlaggedRows]);
+
+  const filteredSkipped = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return skippedDetails.filter((s) => {
+      if (pageFilter !== 'all' && String(s.pageNum ?? '') !== pageFilter) return false;
+      if (!q) return true;
+      return (
+        s.rawText.toLowerCase().includes(q) ||
+        s.reason.toLowerCase().includes(q) ||
+        s.category.toLowerCase().includes(q)
+      );
+    });
+  }, [skippedDetails, pageFilter, searchQuery]);
 
   const filteredLines = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -91,11 +135,21 @@ export function PdfDebugPanel({
       const payload = {
         strategy: diagnostics?.strategyUsed,
         detectedBank: diagnostics?.detectedBank,
+        bankDetectionConfidence: diagnostics?.bankDetectionConfidence,
+        bankDetectionReason: diagnostics?.bankDetectionReason,
+        statementFormat: diagnostics?.statementFormat,
+        extractionMethod: diagnostics?.extractionMethod,
+        parsingConfidence: diagnostics?.parsingConfidence,
+        ocrStatus: diagnostics?.ocrStatus,
+        ocrFallbackError: diagnostics?.ocrFallbackError,
         pages: pdfResult.pageCount,
         extractedChars: pdfResult.extractedTextChars,
         visualColumns,
         perPageGeometry,
         reconciliation: diagnostics?.balanceReconciliation,
+        skippedRows: diagnostics?.skippedRows ?? 0,
+        skippedReasonCounts: diagnostics?.skippedReasonCounts,
+        sampleSkippedRows: skippedDetails.slice(0, 30),
         sampleRows: previewRows.slice(0, 25).map((r) => ({
           pageNum: r.pageNum,
           date: r.date,
@@ -110,6 +164,7 @@ export function PdfDebugPanel({
           validationErrors: r.validationErrors,
         })),
         unrecognizedCount: diagnostics?.unrecognizedRows.length ?? 0,
+        parsingErrors: diagnostics?.parsingErrors ?? [],
       };
       await navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
       toast.success('Copied PDF debug summary to clipboard (stays local).');
@@ -123,20 +178,35 @@ export function PdfDebugPanel({
       {/* Header Strip */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-secondary/30 px-4 py-3">
         <div className="min-w-0">
-          <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
+          <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-foreground">
             <Bug className="h-4 w-4 text-primary shrink-0" />
             <span>PDF Extraction Debug Mode</span>
             <span className="text-muted-foreground">·</span>
             <span className="truncate font-normal text-muted-foreground">
               {diagnostics?.strategyUsed || 'Unknown Strategy'}
             </span>
+            {diagnostics?.parsingConfidence !== undefined && diagnostics.parsingConfidence > 0 && (
+              <>
+                <span className="text-muted-foreground">·</span>
+                <span className="font-mono text-[11px] font-medium tabular-nums text-foreground">
+                  Confidence {diagnostics.parsingConfidence}%
+                </span>
+              </>
+            )}
           </div>
           <div className="mt-0.5 font-mono text-[11px] tabular-nums text-muted-foreground">
-            {pdfResult.pageCount}p · {pdfResult.extractedTextChars.toLocaleString()} chars ·{' '}
+            {pdfResult.pageCount}p · {diagnostics?.extractionMethod || 'digital_text'} ·{' '}
             {positionedLines.length} lines · {previewRows.length} rows ·{' '}
-            {diagnostics?.unrecognizedRows.length ?? 0} unrecognized ·{' '}
-            {visualColumns.length} detected X-columns
+            {diagnostics?.skippedRows ?? 0} skipped · {diagnostics?.unrecognizedRows.length ?? 0}{' '}
+            unrecognized · {flaggedRowCount} flagged
           </div>
+          {diagnostics?.bankDetectionReason && (
+            <div className="mt-0.5 text-[11px] text-muted-foreground">
+              Detection ({diagnostics.bankDetectionConfidence || 'medium'}):{' '}
+              {diagnostics.bankDetectionReason}
+              {diagnostics.statementFormat ? ` · Format: ${diagnostics.statementFormat}` : ''}
+            </div>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -165,6 +235,33 @@ export function PdfDebugPanel({
         </div>
       </div>
 
+      {/* Balance Continuity Equation Strip */}
+      {diagnostics?.balanceReconciliation &&
+        diagnostics.balanceReconciliation.status !== 'unavailable' &&
+        diagnostics.balanceReconciliation.openingBalance !== undefined &&
+        diagnostics.balanceReconciliation.closingBalance !== undefined && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-secondary/15 px-4 py-2 font-mono text-[11px] tabular-nums">
+            <div className="text-muted-foreground">
+              Open <span className="text-foreground">{formatINR(diagnostics.balanceReconciliation.openingBalance)}</span>
+              {' + '}Cr <span className="text-emerald-600 dark:text-emerald-400">{formatINR(diagnostics.balanceReconciliation.totalCredits)}</span>
+              {' − '}Dr <span className="text-foreground">{formatINR(diagnostics.balanceReconciliation.totalDebits)}</span>
+              {' = '}Exp <span className="text-foreground">{formatINR(diagnostics.balanceReconciliation.expectedClosingBalance ?? 0)}</span>
+              {' vs '}Actual <span className="text-foreground">{formatINR(diagnostics.balanceReconciliation.closingBalance)}</span>
+            </div>
+            <div
+              className={
+                diagnostics.balanceReconciliation.status === 'matched'
+                  ? 'font-sans font-medium text-emerald-600 dark:text-emerald-400'
+                  : 'font-sans font-medium text-amber-600 dark:text-amber-400'
+              }
+            >
+              {diagnostics.balanceReconciliation.status === 'matched'
+                ? 'Running Balance Verified'
+                : `Mismatch Δ ${formatINR(Math.abs(diagnostics.balanceReconciliation.discrepancy ?? 0))} (${diagnostics.balanceReconciliation.rowLevelMismatches} row transitions)`}
+            </div>
+          </div>
+        )}
+
       {/* Sub-navigation & Filters */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-2.5 text-xs">
         <div className="flex flex-wrap items-center gap-1">
@@ -179,6 +276,18 @@ export function PdfDebugPanel({
           >
             <FileText className="h-3.5 w-3.5" />
             Parsed Rows ({previewRows.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('rejected_skipped')}
+            className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors ${
+              activeTab === 'rejected_skipped'
+                ? 'bg-primary text-primary-foreground'
+                : 'text-muted-foreground hover:bg-secondary hover:text-foreground'
+            }`}
+          >
+            Rejected &amp; Skipped (
+            {(diagnostics?.unrecognizedRows.length ?? 0) + (diagnostics?.skippedRows ?? 0)})
           </button>
           <button
             type="button"
@@ -202,11 +311,22 @@ export function PdfDebugPanel({
             }`}
           >
             <Columns3 className="h-3.5 w-3.5" />
-            Column Positions &amp; Unrecognized ({diagnostics?.unrecognizedRows.length ?? 0})
+            Column Mapping ({visualColumns.length})
           </button>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {activeTab === 'rows' && flaggedRowCount > 0 && (
+            <label className="inline-flex items-center gap-1.5 text-[11px] text-amber-700 dark:text-amber-400 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={onlyFlaggedRows}
+                onChange={(e) => setOnlyFlaggedRows(e.target.checked)}
+                className="accent-primary"
+              />
+              Issues only ({flaggedRowCount})
+            </label>
+          )}
           {pageNumbers.length > 0 && (
             <SelectNative
               value={pageFilter}
@@ -228,7 +348,7 @@ export function PdfDebugPanel({
               <Input
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Filter text or date..."
+                placeholder="Filter text or reason..."
                 className="h-7 w-44 pl-7 text-xs"
               />
             </div>
@@ -350,6 +470,100 @@ export function PdfDebugPanel({
               )}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {/* TAB 1B: Rejected Unrecognized Rows & Skipped Rows with Reasons */}
+      {activeTab === 'rejected_skipped' && (
+        <div className="space-y-4 p-4 text-xs">
+          {skippedReasonEntries.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="font-medium text-foreground">
+                Skipped Row Reasons Summary ({diagnostics?.skippedRows ?? 0} total)
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {skippedReasonEntries.map(([reason, count]) => (
+                  <div
+                    key={reason}
+                    className="rounded border border-border bg-secondary/25 px-2.5 py-1 text-[11px] text-foreground"
+                  >
+                    {reason}{' '}
+                    <span className="font-mono font-semibold tabular-nums text-muted-foreground">
+                      ({count})
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {diagnostics && diagnostics.unrecognizedRows.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="font-medium text-amber-800 dark:text-amber-300">
+                Unrecognized / Rejected Candidate Rows ({diagnostics.unrecognizedRows.length}) — Never Silently Discarded
+              </div>
+              <div className="max-h-52 divide-y divide-border overflow-auto rounded border border-border">
+                {diagnostics.unrecognizedRows.map((u, idx) => (
+                  <div
+                    key={`rej-${u.rowIndex}-${idx}`}
+                    className="flex items-start justify-between gap-3 px-3 py-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="break-all font-mono text-[11px] text-foreground">
+                        {u.pageNum ? `[P${u.pageNum} · R${u.rowIndex}] ` : `[R${u.rowIndex}] `}
+                        {u.rawText}
+                      </div>
+                      <div className="text-[11px] text-amber-700 dark:text-amber-400">
+                        {u.reason}
+                      </div>
+                    </div>
+                    {onPromoteUnrecognizedRow && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-7 shrink-0 whitespace-nowrap px-2 text-[11px]"
+                        onClick={() => onPromoteUnrecognizedRow(u)}
+                      >
+                        + Add to Fix
+                      </Button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="space-y-1.5">
+            <div className="font-medium text-foreground">
+              Skipped Non-Transaction Lines ({filteredSkipped.length}
+              {skippedDetails.length < (diagnostics?.skippedRows ?? 0)
+                ? ` shown of ${diagnostics?.skippedRows}`
+                : ''}
+              )
+            </div>
+            {filteredSkipped.length === 0 ? (
+              <div className="rounded border border-border bg-secondary/20 px-3 py-4 text-center text-muted-foreground">
+                No skipped non-transaction lines match this filter.
+              </div>
+            ) : (
+              <div className="max-h-60 divide-y divide-border overflow-auto rounded border border-border">
+                {filteredSkipped.slice(0, 150).map((item, idx) => (
+                  <div key={`skip-${item.rowIndex}-${idx}`} className="px-3 py-2">
+                    <div className="flex items-center justify-between gap-2 text-[10px] text-muted-foreground">
+                      <span className="font-mono tabular-nums">
+                        {item.pageNum ? `P${item.pageNum} · ` : ''}Row {item.rowIndex}
+                      </span>
+                      <span className="font-medium text-foreground">{item.reason}</span>
+                    </div>
+                    <div className="mt-0.5 break-all font-mono text-[11px] text-muted-foreground">
+                      {item.rawText}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
 

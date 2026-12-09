@@ -13,7 +13,7 @@ export function PWAInstallButton({ compact = false }: { compact?: boolean }) {
   const handleInstall = async () => {
     const accepted = await promptInstall();
     if (accepted) {
-      toast.success('BankLens installed for direct offline desktop/mobile access.');
+      toast.success('finTrack installed for direct offline desktop/mobile access.');
     }
   };
 
@@ -23,7 +23,7 @@ export function PWAInstallButton({ compact = false }: { compact?: boolean }) {
       size="sm"
       onClick={handleInstall}
       className={compact ? 'h-9 px-2.5' : undefined}
-      title="Install BankLens for offline access"
+      title="Install finTrack for offline access"
     >
       <Download className="h-3.5 w-3.5" />
       <span className={compact ? 'hidden md:inline' : undefined}>Install App</span>
@@ -44,7 +44,7 @@ export function OfflineNoticeBanner() {
       <div className="mx-auto flex max-w-[1440px] items-center gap-2">
         <WifiOff className="h-3.5 w-3.5 shrink-0 text-primary" />
         <span>
-          <strong>Offline Mode</strong> — BankLens is running locally from browser cache &amp; IndexedDB. All statement imports (CSV, Excel, digital PDF), categorization, analytics, and backups work fully offline.
+          <strong>Offline Mode</strong> — finTrack is running locally from browser cache &amp; IndexedDB. All statement imports (CSV, Excel, digital PDF), categorization, analytics, and backups work fully offline.
         </span>
       </div>
     </div>
