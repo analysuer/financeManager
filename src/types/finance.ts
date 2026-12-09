@@ -7,8 +7,11 @@ export type NavPage =
   | 'categories'
   | 'people'
   | 'transfers'
+  | 'money_flow'
   | 'analytics'
   | 'settings';
+
+export type FundAllocationMethod = 'fifo' | 'proportional';
 
 export type DateRangePreset =
   | 'this_month'
@@ -114,6 +117,8 @@ export interface Transaction {
   notes?: string;
   dedupeHash: string;
   importBatchId?: string;
+  sourceFileName?: string;
+  statementId?: string;
   isDemo: boolean;
   createdAt: string;
 }
@@ -274,8 +279,51 @@ export interface TransactionFilterState {
   dateTo: string;
   minAmount: string;
   maxAmount: string;
+  amountRangeId?: string; // 'all' | 'unassigned' | AmountRangeDefinition.id
   includeInternalTransfers: boolean;
   transactionType: string; // 'all' or TransactionType
+}
+
+export type SupportedCurrencyCode = 'INR' | 'USD' | 'EUR' | 'GBP' | 'AED' | 'SGD';
+
+export interface AmountRangeDefinition {
+  id: string;
+  name: string;
+  minAmount: number; // Inclusive lower bound (>= 0)
+  maxAmount: number | null; // Inclusive upper bound, or null for unlimited ("onwards")
+  color: string;
+  currencyCode?: SupportedCurrencyCode;
+}
+
+export interface AmountSegmentationConfig {
+  currencyCode: SupportedCurrencyCode;
+  ranges: AmountRangeDefinition[];
+  updatedAt: string;
+}
+
+export interface AmountRangeValidationIssue {
+  severity: 'error' | 'warning';
+  code:
+    | 'empty_ranges'
+    | 'empty_name'
+    | 'duplicate_name'
+    | 'negative_min'
+    | 'max_below_min'
+    | 'multiple_unlimited'
+    | 'unlimited_not_highest'
+    | 'overlap'
+    | 'gap'
+    | 'min_above_zero';
+  message: string;
+  rangeIds?: string[];
+  gapStart?: number;
+  gapEnd?: number;
+}
+
+export interface AmountRangeValidationResult {
+  isValid: boolean; // True when there are zero blocking errors (warnings allowed)
+  errors: AmountRangeValidationIssue[];
+  warnings: AmountRangeValidationIssue[];
 }
 
 export type ParsedRowRole =
@@ -469,6 +517,7 @@ export interface BankLensBackup {
     loans?: LoanRecord[];
     loanRepayments?: LoanRepayment[];
     pdfParserConfigs?: PdfParserConfig[];
+    amountSegmentationConfig?: AmountSegmentationConfig;
     transferSuggestions: TransferSuggestion[];
     importBatches: ImportBatch[];
   };

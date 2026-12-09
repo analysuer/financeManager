@@ -3,9 +3,18 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { Toaster, toast } from 'sonner';
 import { Info, FileUp, RotateCcw } from 'lucide-react';
 import { registerSW } from 'virtual:pwa-register';
-import { clearDemoDataOnly, db } from './db/database';
+import { clearDemoDataOnly, db, saveAmountSegmentationConfigToDb } from './db/database';
 import { seedDemoDatasetIfFresh } from './db/demoData';
-import type { NavPage, TransactionFilterState } from './types/finance';
+import type {
+  AmountSegmentationConfig,
+  NavPage,
+  TransactionFilterState,
+} from './types/finance';
+import {
+  AMOUNT_SEGMENTATION_META_KEY,
+  loadAmountSegmentationConfig,
+  sanitizeAmountSegmentationConfig,
+} from './lib/engine/amountSegmentationEngine';
 import { migrateExistingTransactionClassifications } from './lib/engine/loanEngine';
 import { isReviewQueueTx, isUncategorizedTx } from './lib/utils';
 import { Sidebar } from './components/layout/Sidebar';
@@ -21,6 +30,7 @@ import { PeopleMerchantsPage } from './pages/PeopleMerchantsPage';
 import { TransfersPage } from './pages/TransfersPage';
 import { AnalyticsPage } from './pages/AnalyticsPage';
 import { SettingsBackupPage } from './pages/SettingsBackupPage';
+import { MoneyFlowAnalyzer } from './components/MoneyFlowAnalyzer';
 import { Button } from './components/ui/button';
 
 const DEFAULT_FILTERS: TransactionFilterState = {
@@ -36,6 +46,7 @@ const DEFAULT_FILTERS: TransactionFilterState = {
   dateTo: '',
   minAmount: '',
   maxAmount: '',
+  amountRangeId: 'all',
   includeInternalTransfers: true,
   transactionType: 'all',
 };
@@ -46,6 +57,9 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [selectedAccountId, setSelectedAccountId] = useState<string>('all');
   const [txFilters, setTxFilters] = useState<TransactionFilterState>(DEFAULT_FILTERS);
+  const [amountConfig, setAmountConfig] = useState<AmountSegmentationConfig>(() =>
+    loadAmountSegmentationConfig()
+  );
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     if (typeof window !== 'undefined') {
       const saved = window.localStorage.getItem('banklens-theme');
@@ -106,6 +120,25 @@ export default function App() {
   const importBatches = useLiveQuery(() => db.importBatches.toArray(), [], []);
   const modeRecord = useLiveQuery(() => db.appMeta.get('mode'), []);
   const dismissedDupRecord = useLiveQuery(() => db.appMeta.get('dismissedDuplicatePairs'), []);
+  const amountConfigMetaRecord = useLiveQuery(
+    () => db.appMeta.get(AMOUNT_SEGMENTATION_META_KEY),
+    []
+  );
+
+  useEffect(() => {
+    if (amountConfigMetaRecord?.value) {
+      const synced = sanitizeAmountSegmentationConfig(amountConfigMetaRecord.value);
+      setAmountConfig((prev) =>
+        prev.updatedAt === synced.updatedAt ? prev : synced
+      );
+    }
+  }, [amountConfigMetaRecord]);
+
+  const handleSaveAmountConfig = async (nextConfig: AmountSegmentationConfig) => {
+    const saved = await saveAmountSegmentationConfigToDb(nextConfig);
+    setAmountConfig(saved);
+    toast.success('Amount ranges saved. All transactions and analytics recalculated.');
+  };
 
   const dismissedDuplicatePairs = useMemo(
     () =>
@@ -271,6 +304,8 @@ export default function App() {
                 entities={entities}
                 contactGroups={contactGroups}
                 loans={loans}
+                amountConfig={amountConfig}
+                onSaveAmountConfig={handleSaveAmountConfig}
                 filters={txFilters}
                 onChangeFilters={setTxFilters}
                 onResetFilters={() =>
@@ -343,6 +378,16 @@ export default function App() {
               />
             )}
 
+            {activePage === 'money_flow' && (
+              <MoneyFlowAnalyzer
+                accounts={accounts}
+                transactions={transactions}
+                entities={entities}
+                selectedAccountId={selectedAccountId}
+                onDrillDown={handleDrillDown}
+              />
+            )}
+
             {activePage === 'analytics' && (
               <AnalyticsPage
                 accounts={accounts}
@@ -350,6 +395,8 @@ export default function App() {
                 categories={categories}
                 entities={entities}
                 selectedAccountId={selectedAccountId}
+                amountConfig={amountConfig}
+                onSaveAmountConfig={handleSaveAmountConfig}
                 onDrillDown={handleDrillDown}
               />
             )}
@@ -365,6 +412,8 @@ export default function App() {
                 loans={loans}
                 importBatches={importBatches}
                 isDemoMode={isDemoMode}
+                amountConfig={amountConfig}
+                onSaveAmountConfig={handleSaveAmountConfig}
               />
             )}
           </div>

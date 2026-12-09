@@ -1,5 +1,6 @@
 import Dexie, { type Table } from 'dexie';
 import type {
+  AmountSegmentationConfig,
   AppMetaRecord,
   BankAccount,
   BankLensBackup,
@@ -15,6 +16,12 @@ import type {
   Transaction,
   TransferSuggestion,
 } from '../types/finance';
+import {
+  AMOUNT_SEGMENTATION_META_KEY,
+  loadAmountSegmentationConfig,
+  sanitizeAmountSegmentationConfig,
+  saveAmountSegmentationConfigToLocalStorage,
+} from '../lib/engine/amountSegmentationEngine';
 
 export const DEFAULT_CATEGORIES: Category[] = [
   { id: 'cat_food', name: 'Food', subcategories: ['Dining Out', 'Food Delivery', 'Groceries', 'Coffee & Snacks'], type: 'expense', color: '#ea580c', isDefault: true },
@@ -229,6 +236,14 @@ export async function resetAllData(): Promise<void> {
   );
 }
 
+export async function saveAmountSegmentationConfigToDb(
+  config: AmountSegmentationConfig
+): Promise<AmountSegmentationConfig> {
+  const saved = saveAmountSegmentationConfigToLocalStorage(config);
+  await db.appMeta.put({ key: AMOUNT_SEGMENTATION_META_KEY, value: saved });
+  return saved;
+}
+
 export async function exportFullBackup(): Promise<BankLensBackup> {
   const [
     accounts,
@@ -244,6 +259,7 @@ export async function exportFullBackup(): Promise<BankLensBackup> {
     transferSuggestions,
     importBatches,
     mode,
+    amountRangeMeta,
   ] = await Promise.all([
     db.accounts.toArray(),
     db.transactions.toArray(),
@@ -258,7 +274,12 @@ export async function exportFullBackup(): Promise<BankLensBackup> {
     db.transferSuggestions.toArray(),
     db.importBatches.toArray(),
     getAppMode(),
+    db.appMeta.get(AMOUNT_SEGMENTATION_META_KEY),
   ]);
+
+  const amountSegmentationConfig = amountRangeMeta?.value
+    ? sanitizeAmountSegmentationConfig(amountRangeMeta.value)
+    : loadAmountSegmentationConfig();
 
   return {
     app: 'BankLens',
@@ -276,6 +297,7 @@ export async function exportFullBackup(): Promise<BankLensBackup> {
       loans,
       loanRepayments,
       pdfParserConfigs,
+      amountSegmentationConfig,
       transferSuggestions,
       importBatches,
     },
@@ -426,6 +448,11 @@ export async function restoreFullBackup(backup: BankLensBackup): Promise<void> {
       }
       if (importBatches.length > 0) {
         await db.importBatches.bulkPut(importBatches);
+      }
+      if (rawData.amountSegmentationConfig) {
+        const restoredConfig = sanitizeAmountSegmentationConfig(rawData.amountSegmentationConfig);
+        saveAmountSegmentationConfigToLocalStorage(restoredConfig);
+        await db.appMeta.put({ key: AMOUNT_SEGMENTATION_META_KEY, value: restoredConfig });
       }
       await db.appMeta.put({ key: 'mode', value: resolvedMode });
       await db.appMeta.put({ key: 'initialized', value: true });

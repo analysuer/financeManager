@@ -12,11 +12,13 @@ import {
   Layers,
   RotateCcw,
   Search,
+  SlidersHorizontal,
   Tags,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { db } from '../db/database';
 import type {
+  AmountSegmentationConfig,
   BankAccount,
   Category,
   ContactGroup,
@@ -60,6 +62,13 @@ import { SmartCategorizeModal } from '../components/SmartCategorizeModal';
 import { SmartCategoryPicker } from '../components/SmartCategoryPicker';
 import { ClassificationReviewQueue } from '../components/ClassificationReviewQueue';
 import { BulkClassifyModal } from '../components/BulkClassifyModal';
+import { AmountRangeManager } from '../components/AmountRangeManager';
+import {
+  classifyTransactionAmountRange,
+  formatRangeBounds,
+  getShortRangeName,
+  UNASSIGNED_AMOUNT_RANGE_ID,
+} from '../lib/engine/amountSegmentationEngine';
 
 interface TransactionsPageProps {
   accounts: BankAccount[];
@@ -68,6 +77,8 @@ interface TransactionsPageProps {
   entities: Entity[];
   contactGroups?: ContactGroup[];
   loans?: LoanRecord[];
+  amountConfig: AmountSegmentationConfig;
+  onSaveAmountConfig: (nextConfig: AmountSegmentationConfig) => void;
   filters: TransactionFilterState;
   onChangeFilters: (next: TransactionFilterState) => void;
   onResetFilters: () => void;
@@ -84,11 +95,14 @@ export function TransactionsPage({
   entities,
   contactGroups = [],
   loans = [],
+  amountConfig,
+  onSaveAmountConfig,
   filters,
   onChangeFilters,
   onResetFilters,
 }: TransactionsPageProps) {
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(false);
+  const [rangeConfigOpen, setRangeConfigOpen] = useState(false);
   const [sortKey, setSortKey] = useState<SortKey>('date');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
   const [page, setPage] = useState(1);
@@ -202,17 +216,28 @@ export function TransactionsPage({
         if (minAmt !== null && Number.isFinite(minAmt) && amount < minAmt) return false;
         if (maxAmt !== null && Number.isFinite(maxAmt) && amount > maxAmt) return false;
 
+        const assignedRange = classifyTransactionAmountRange(tx, amountConfig.ranges);
+        if (filters.amountRangeId && filters.amountRangeId !== 'all') {
+          if (filters.amountRangeId === UNASSIGNED_AMOUNT_RANGE_ID) {
+            if (assignedRange !== null) return false;
+          } else if (assignedRange?.id !== filters.amountRangeId) {
+            return false;
+          }
+        }
+
         if (searchLower) {
           const entName = resolvedEnt?.name || '';
           const groupName = resolvedEnt?.groupId ? groupMap.get(resolvedEnt.groupId)?.name || '' : '';
           const clsLabel = getClassificationMeta(getEffectiveClassification(tx)).label;
           const catName = tx.categoryId ? categoryMap.get(tx.categoryId)?.name || '' : '';
+          const rangeName = assignedRange ? assignedRange.name : 'Outside Ranges';
           const haystack = [
             tx.beneficiary,
             entName,
             groupName,
             clsLabel,
             catName,
+            rangeName,
             tx.description,
             tx.originalNarration,
             tx.upiId || '',
@@ -244,7 +269,26 @@ export function TransactionsPage({
     entityMap,
     groupMap,
     categoryMap,
+    amountConfig.ranges,
   ]);
+
+  const activeAmountRange = useMemo(() => {
+    if (!filters.amountRangeId || filters.amountRangeId === 'all') return null;
+    if (filters.amountRangeId === UNASSIGNED_AMOUNT_RANGE_ID) {
+      return { id: UNASSIGNED_AMOUNT_RANGE_ID, name: 'Outside Ranges' };
+    }
+    const found = amountConfig.ranges.find((r) => r.id === filters.amountRangeId);
+    return found ? { id: found.id, name: found.name } : null;
+  }, [filters.amountRangeId, amountConfig.ranges]);
+
+  const unassignedRangeCount = useMemo(
+    () =>
+      transactions.reduce(
+        (acc, tx) => (classifyTransactionAmountRange(tx, amountConfig.ranges) === null ? acc + 1 : acc),
+        0
+      ),
+    [transactions, amountConfig.ranges]
+  );
 
   const reviewClassificationTransactions = useMemo(
     () =>
@@ -631,8 +675,38 @@ export function TransactionsPage({
                   </option>
                 ))}
               </SelectNative>
+
+              <SelectNative
+                value={filters.amountRangeId || 'all'}
+                onChange={(e) => updateFilter('amountRangeId', e.target.value)}
+                className="w-48 text-xs"
+                aria-label="Filter by amount range"
+              >
+                <option value="all">All Amount Ranges</option>
+                {amountConfig.ranges.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {getShortRangeName(r.name)} ({formatRangeBounds(r, amountConfig.currencyCode)})
+                  </option>
+                ))}
+                {unassignedRangeCount > 0 && (
+                  <option value={UNASSIGNED_AMOUNT_RANGE_ID}>
+                    Outside Ranges ({unassignedRangeCount})
+                  </option>
+                )}
+              </SelectNative>
             </>
           )}
+
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setRangeConfigOpen(true)}
+            className="h-9 whitespace-nowrap"
+            title="Configure custom transaction amount ranges"
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            Ranges
+          </Button>
 
           <Button
             variant="outline"
@@ -789,6 +863,24 @@ export function TransactionsPage({
                       onClick={() => updateFilter('groupId', 'all')}
                       className="ml-1 text-muted-foreground hover:text-foreground cursor-pointer"
                       aria-label="Clear group filter"
+                    >
+                      ×
+                    </button>
+                  </span>
+                </>
+              )}
+              {activeAmountRange && (
+                <>
+                  <span className="text-muted-foreground" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="font-medium text-primary">
+                    Amount Range: {activeAmountRange.name}{' '}
+                    <button
+                      type="button"
+                      onClick={() => updateFilter('amountRangeId', 'all')}
+                      className="ml-1 text-muted-foreground hover:text-foreground cursor-pointer"
+                      aria-label="Clear amount range filter"
                     >
                       ×
                     </button>
@@ -955,6 +1047,12 @@ export function TransactionsPage({
                     </th>
                     <th
                       className="whitespace-nowrap px-3 py-3 font-medium"
+                      title="Automatic transaction size tier based on absolute amount (separate from Financial Treatment & Category)"
+                    >
+                      Amount Range
+                    </th>
+                    <th
+                      className="whitespace-nowrap px-3 py-3 font-medium"
                       title="Accounting role of the money (Actual Expense, Money Lent, Actual Income, Capital, Internal Transfer, etc.)"
                     >
                       Financial Treatment
@@ -978,7 +1076,7 @@ export function TransactionsPage({
                   {pageItems.length === 0 ? (
                     <tr>
                       <td
-                        colSpan={11}
+                        colSpan={12}
                         className="px-6 py-12 text-center text-sm text-muted-foreground"
                       >
                         No transactions match the current filters.
@@ -1000,6 +1098,7 @@ export function TransactionsPage({
                         : undefined;
                       const linkedLoan = tx.loanId ? loanMap.get(tx.loanId) : undefined;
                       const categoryOptional = isCategoryOptionalForClassification(effectiveCls);
+                      const amountRange = classifyTransactionAmountRange(tx, amountConfig.ranges);
 
                       return (
                         <tr
@@ -1074,6 +1173,35 @@ export function TransactionsPage({
                           {/* Credit */}
                           <td className="whitespace-nowrap px-3 py-2.5 text-right align-top font-mono font-medium tabular-nums text-emerald-600 dark:text-emerald-400">
                             {tx.credit > 0 ? formatINR(tx.credit) : '—'}
+                          </td>
+
+                          {/* Amount Range (Separate from Financial Treatment & Category) */}
+                          <td className="whitespace-nowrap px-3 py-2.5 align-top">
+                            {amountRange ? (
+                              <button
+                                type="button"
+                                onClick={() => updateFilter('amountRangeId', amountRange.id)}
+                                className="inline-flex items-center gap-1.5 text-left hover:underline cursor-pointer"
+                                title={`${amountRange.name} (${formatRangeBounds(amountRange, amountConfig.currencyCode)}) — click to filter by this range`}
+                              >
+                                <span
+                                  className="h-2 w-2 shrink-0 rounded-full"
+                                  style={{ backgroundColor: amountRange.color }}
+                                />
+                                <span className="font-medium text-foreground">
+                                  {getShortRangeName(amountRange.name)}
+                                </span>
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => updateFilter('amountRangeId', UNASSIGNED_AMOUNT_RANGE_ID)}
+                                className="text-left text-muted-foreground hover:underline cursor-pointer"
+                                title="Amount falls outside your configured ranges"
+                              >
+                                Outside Ranges
+                              </button>
+                            )}
                           </td>
 
                           {/* 2. Financial Treatment (Accounting Role) */}
@@ -1539,6 +1667,26 @@ export function TransactionsPage({
               </DialogFooter>
             </form>
           )}
+        </DialogContent>
+      </Dialog>
+
+      {/* Configure Custom Transaction Amount Ranges Dialog */}
+      <Dialog open={rangeConfigOpen} onOpenChange={setRangeConfigOpen}>
+        <DialogContent className="max-w-3xl">
+          <DialogHeader>
+            <DialogTitle>Configure Custom Transaction Amount Ranges</DialogTitle>
+            <DialogDescription>
+              Customize amount thresholds for automatic transaction segmentation. Changes save permanently in local storage and recalculate instantly.
+            </DialogDescription>
+          </DialogHeader>
+          <AmountRangeManager
+            config={amountConfig}
+            onSave={(next) => {
+              onSaveAmountConfig(next);
+              setRangeConfigOpen(false);
+            }}
+            onCancel={() => setRangeConfigOpen(false)}
+          />
         </DialogContent>
       </Dialog>
     </div>

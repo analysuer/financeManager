@@ -69,6 +69,7 @@ import { Input, Label, SelectNative } from '../components/ui/input';
 import { PdfDebugPanel } from '../components/PdfDebugPanel';
 import { PdfManualColumnMapper } from '../components/PdfManualColumnMapper';
 import { VisualPdfDebugger } from '../components/VisualPdfDebugger';
+import { BulkStatementImporter } from '../components/BulkStatementImporter';
 
 interface ImportPageProps {
   accounts: BankAccount[];
@@ -129,6 +130,8 @@ export function ImportPage({
     [accounts]
   );
 
+  const [importMode, setImportMode] = useState<'bulk' | 'single'>('bulk');
+  const [pendingBulkFiles, setPendingBulkFiles] = useState<File[]>([]);
   const [step, setStep] = useState<'upload' | 'map' | 'preview' | 'done'>('upload');
   const [file, setFile] = useState<File | null>(null);
   const [fileType, setFileType] = useState<'csv' | 'xlsx' | 'xls' | 'pdf'>('csv');
@@ -1177,29 +1180,80 @@ export function ImportPage({
 
   return (
     <div className="space-y-6">
-      {/* Stepper Indicator */}
-      <div className="flex flex-wrap items-center gap-3 border-b border-border pb-4 text-xs">
-        {[
-          { id: 'upload', num: '1', label: 'Upload & Account' },
-          { id: 'map', num: '2', label: 'Map / Extract' },
-          { id: 'preview', num: '3', label: 'Validate & Edit' },
-          { id: 'done', num: '4', label: 'Imported' },
-        ].map((s, idx) => {
-          const active = step === s.id;
-          return (
-            <React.Fragment key={s.id}>
-              {idx > 0 && <span className="text-muted-foreground/40">/</span>}
-              <span
-                className={
-                  active ? 'font-semibold text-primary' : 'font-medium text-muted-foreground'
-                }
-              >
-                {s.num}. {s.label}
-              </span>
-            </React.Fragment>
-          );
-        })}
+      {/* Import Mode Switcher: Bulk Multi-Bank vs Single Statement & PDF Debugger */}
+      <div className="flex flex-col gap-3 border-b border-border pb-4 sm:flex-row sm:items-center sm:justify-between">
+        <div className="inline-flex w-fit rounded-md border border-border bg-secondary/40 p-1 text-xs">
+          <button
+            type="button"
+            onClick={() => setImportMode('bulk')}
+            className={`rounded px-3.5 py-1.5 font-medium transition-colors cursor-pointer ${
+              importMode === 'bulk'
+                ? 'bg-background text-foreground shadow-xs'
+                : 'text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            Bulk Multi-Bank Import
+          </button>
+          <button
+            type="button"
+            onClick={() => setImportMode('single')}
+            className={`rounded px-3.5 py-1.5 font-medium transition-colors cursor-pointer ${
+              importMode === 'single'
+                ? 'bg-background text-foreground shadow-xs'
+                : 'text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            Single Statement &amp; PDF Debugger
+          </button>
+        </div>
+
+        {importMode === 'single' ? (
+          <div className="flex flex-wrap items-center gap-3 text-xs">
+            {[
+              { id: 'upload', num: '1', label: 'Upload & Account' },
+              { id: 'map', num: '2', label: 'Map / Extract' },
+              { id: 'preview', num: '3', label: 'Validate & Edit' },
+              { id: 'done', num: '4', label: 'Imported' },
+            ].map((s, idx) => {
+              const active = step === s.id;
+              return (
+                <React.Fragment key={s.id}>
+                  {idx > 0 && <span className="text-muted-foreground/40">/</span>}
+                  <span
+                    className={
+                      active ? 'font-semibold text-primary' : 'font-medium text-muted-foreground'
+                    }
+                  >
+                    {s.num}. {s.label}
+                  </span>
+                </React.Fragment>
+              );
+            })}
+          </div>
+        ) : (
+          <p className="text-xs text-muted-foreground">
+            Upload unlimited PDF, Excel &amp; CSV statements across banks with independent detection &amp; 3-level dedupe
+          </p>
+        )}
       </div>
+
+      {importMode === 'bulk' ? (
+        <BulkStatementImporter
+          accounts={accounts}
+          rules={rules}
+          entities={entities}
+          pdfParserConfigs={savedPdfConfigs}
+          isDemoMode={isDemoMode}
+          initialFiles={pendingBulkFiles}
+          onConsumedInitialFiles={() => setPendingBulkFiles([])}
+          onOpenInSingleDebugger={(pdfFile) => {
+            setImportMode('single');
+            void handleFileSelected(pdfFile);
+          }}
+          onNavigate={onNavigate}
+        />
+      ) : (
+        <>
 
       {/* Demo Data Separation Notice */}
       {isDemoMode && step !== 'done' && (
@@ -1314,7 +1368,13 @@ export function ImportPage({
                 onDragOver={(e) => e.preventDefault()}
                 onDrop={(e) => {
                   e.preventDefault();
-                  const f = e.dataTransfer.files?.[0];
+                  const dropped = Array.from(e.dataTransfer.files || []);
+                  if (dropped.length > 1) {
+                    setPendingBulkFiles(dropped);
+                    setImportMode('bulk');
+                    return;
+                  }
+                  const f = dropped[0];
                   if (f) handleFileSelected(f);
                 }}
                 onClick={() => fileInputRef.current?.click()}
@@ -1323,10 +1383,18 @@ export function ImportPage({
                 <input
                   ref={fileInputRef}
                   type="file"
+                  multiple
                   accept=".csv,.xlsx,.xls,.pdf"
                   className="hidden"
                   onChange={(e) => {
-                    const f = e.target.files?.[0];
+                    const selected = Array.from(e.target.files || []);
+                    e.target.value = '';
+                    if (selected.length > 1) {
+                      setPendingBulkFiles(selected);
+                      setImportMode('bulk');
+                      return;
+                    }
+                    const f = selected[0];
                     if (f) handleFileSelected(f);
                   }}
                 />
@@ -2743,6 +2811,8 @@ export function ImportPage({
             </div>
           </CardContent>
         </Card>
+      )}
+        </>
       )}
     </div>
   );

@@ -32,7 +32,6 @@ import {
   getDateRangeFromPreset,
   toIsoDate,
 } from '../lib/utils';
-import { computeConsolidatedTopBeneficiaries } from '../lib/engine/beneficiaryCore';
 import {
   computeFinancialLedgerMetrics,
   getTransactionActualExpense,
@@ -42,6 +41,7 @@ import {
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
+import { SplitActualExpenseCharts } from '../components/SplitActualExpenseCharts';
 
 interface DashboardPageProps {
   accounts: BankAccount[];
@@ -185,22 +185,6 @@ export function DashboardPage({
       .filter((b) => b.spent > 0 || b.received > 0 || b.count > 0)
       .sort((a, b) => b.spent - a.spent);
   }, [ledger.accountBalances]);
-
-  // 4. Top 10 Merchants / Persons by Actual Expense Spend (excludes loan disbursements & investments)
-  const topPayees = useMemo(() => {
-    const expenseOnlyTxs = externalTxs.filter((tx) => getTransactionActualExpense(tx) > 0);
-    return computeConsolidatedTopBeneficiaries(expenseOnlyTxs, entities, {
-      direction: 'debit',
-      entityTypeFilter: 'all',
-      limit: 10,
-    }).map((item) => ({
-      name: item.name,
-      entityId: item.entityId,
-      amount: item.paid,
-      count: item.count,
-      aliasCount: item.aliasCount,
-    }));
-  }, [externalTxs, entities]);
 
   const handleMonthClick = (month: string) => {
     const [y, m] = month.split('-').map(Number);
@@ -875,91 +859,17 @@ export function DashboardPage({
         </Card>
       </div>
 
-      {/* Row 3: Top 10 Merchants / Persons by Actual Expense Spend */}
-      <Card>
-        <CardHeader className="flex flex-row items-center justify-between">
-          <div>
-            <CardTitle>Top 10 Merchants &amp; Persons by Actual Expense</CardTitle>
-            <CardDescription>
-              Consolidated across merged aliases and UPI IDs · Excludes loans lent and investments
-            </CardDescription>
-          </div>
-          <Button variant="ghost" size="sm" onClick={() => onNavigate('people')}>
-            People &amp; Merchants
-            <ArrowRight className="h-3.5 w-3.5" />
-          </Button>
-        </CardHeader>
-        <CardContent>
-          {topPayees.length === 0 ? (
-            <div className="py-10 text-center text-sm text-muted-foreground">
-              No actual expense payments recorded in this date range.
-            </div>
-          ) : (
-            <div className="h-80 w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart
-                  data={topPayees}
-                  layout="vertical"
-                  margin={{ top: 4, right: 24, left: 10, bottom: 4 }}
-                >
-                  <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" horizontal={false} />
-                  <XAxis
-                    type="number"
-                    tickFormatter={(v) => formatCompactINR(v)}
-                    tick={{ fontSize: 11, fill: 'var(--muted-foreground)' }}
-                    axisLine={false}
-                    tickLine={false}
-                  />
-                  <YAxis
-                    type="category"
-                    dataKey="name"
-                    width={165}
-                    tick={{ fontSize: 12, fill: 'var(--foreground)' }}
-                    axisLine={false}
-                    tickLine={false}
-                  />
-                  <Tooltip
-                    cursor={{ fill: 'var(--secondary)', opacity: 0.45 }}
-                    contentStyle={{
-                      backgroundColor: 'var(--card)',
-                      borderColor: 'var(--border)',
-                      borderRadius: '6px',
-                      fontSize: '12px',
-                      color: 'var(--foreground)',
-                    }}
-                    formatter={(val: unknown) => [formatINR(Number(val)), 'Actual Expense']}
-                  />
-                  <Bar
-                    dataKey="amount"
-                    fill="#00a878"
-                    radius={[0, 4, 4, 0]}
-                    maxBarSize={22}
-                    className="cursor-pointer"
-                    onClick={(data) => {
-                      const row = data?.payload as { entityId?: string; name?: string } | undefined;
-                      if (row?.entityId) {
-                        onDrillDown({
-                          entityId: row.entityId,
-                          classification: 'actual_expense',
-                          dateFrom: from,
-                          dateTo: to,
-                        });
-                      } else if (row?.name) {
-                        onDrillDown({
-                          search: row.name,
-                          classification: 'actual_expense',
-                          dateFrom: from,
-                          dateTo: to,
-                        });
-                      }
-                    }}
-                  />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          )}
-        </CardContent>
-      </Card>
+      {/* Row 3: Separate Top 10 Merchants & Top 10 Persons by Actual Expense */}
+      <SplitActualExpenseCharts
+        accounts={accounts}
+        transactions={transactions}
+        entities={entities}
+        selectedAccountId={selectedAccountId}
+        dateFrom={from}
+        dateTo={to}
+        onNavigate={onNavigate}
+        onDrillDown={onDrillDown}
+      />
     </div>
   );
 }

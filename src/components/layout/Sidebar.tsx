@@ -5,6 +5,7 @@ import {
   Building2,
   Database,
   FileUp,
+  GitBranch,
   HandCoins,
   LayoutDashboard,
   ListOrdered,
@@ -45,6 +46,7 @@ const NAV_ITEMS: Array<{
   { id: 'categories', label: 'Categories & Rules', icon: Tags, group: 'manage' },
   { id: 'people', label: 'People & Merchants', icon: Users, group: 'manage' },
   { id: 'transfers', label: 'Internal Transfers', icon: ArrowLeftRight, group: 'manage' },
+  { id: 'money_flow', label: 'Money Flow', icon: GitBranch, group: 'insights' },
   { id: 'analytics', label: 'Analytics', icon: BarChart3, group: 'insights' },
   { id: 'settings', label: 'Backup & Settings', icon: Database, group: 'insights' },
 ];

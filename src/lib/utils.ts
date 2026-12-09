@@ -1,6 +1,6 @@
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
-import type { DateRangePreset } from '../types/finance';
+import type { DateRangePreset, SupportedCurrencyCode } from '../types/finance';
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -13,39 +13,75 @@ export function generateId(prefix = 'id'): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
-const inrFormatter = new Intl.NumberFormat('en-IN', {
-  style: 'currency',
-  currency: 'INR',
-  minimumFractionDigits: 2,
-  maximumFractionDigits: 2,
-});
+export const CURRENCY_META: Record<
+  SupportedCurrencyCode,
+  { code: SupportedCurrencyCode; symbol: string; locale: string; label: string }
+> = {
+  INR: { code: 'INR', symbol: '₹', locale: 'en-IN', label: 'INR (₹) — Indian Rupee' },
+  USD: { code: 'USD', symbol: '$', locale: 'en-US', label: 'USD ($) — US Dollar' },
+  EUR: { code: 'EUR', symbol: '€', locale: 'de-DE', label: 'EUR (€) — Euro' },
+  GBP: { code: 'GBP', symbol: '£', locale: 'en-GB', label: 'GBP (£) — British Pound' },
+  AED: { code: 'AED', symbol: 'AED ', locale: 'en-AE', label: 'AED — UAE Dirham' },
+  SGD: { code: 'SGD', symbol: 'S$', locale: 'en-SG', label: 'SGD (S$) — Singapore Dollar' },
+};
 
-const inrWholeFormatter = new Intl.NumberFormat('en-IN', {
-  style: 'currency',
-  currency: 'INR',
-  minimumFractionDigits: 0,
-  maximumFractionDigits: 0,
-});
+const currencyFormatterCache = new Map<string, Intl.NumberFormat>();
 
-export function formatINR(amount: number, showDecimals = true): string {
-  const safe = Number.isFinite(amount) ? amount : 0;
-  return showDecimals ? inrFormatter.format(safe) : inrWholeFormatter.format(safe);
+function getCurrencyFormatter(
+  currencyCode: SupportedCurrencyCode,
+  showDecimals: boolean
+): Intl.NumberFormat {
+  const key = `${currencyCode}_${showDecimals ? 'dec' : 'whole'}`;
+  const existing = currencyFormatterCache.get(key);
+  if (existing) return existing;
+  const meta = CURRENCY_META[currencyCode] || CURRENCY_META.INR;
+  const formatter = new Intl.NumberFormat(meta.locale, {
+    style: 'currency',
+    currency: meta.code,
+    minimumFractionDigits: showDecimals ? 2 : 0,
+    maximumFractionDigits: showDecimals ? 2 : 0,
+  });
+  currencyFormatterCache.set(key, formatter);
+  return formatter;
 }
 
-export function formatCompactINR(amount: number): string {
+export function formatCurrencyAmount(
+  amount: number,
+  currencyCode: SupportedCurrencyCode = 'INR',
+  showDecimals = true
+): string {
+  const safe = Number.isFinite(amount) ? amount : 0;
+  return getCurrencyFormatter(currencyCode, showDecimals).format(safe);
+}
+
+export function formatCompactCurrencyAmount(
+  amount: number,
+  currencyCode: SupportedCurrencyCode = 'INR'
+): string {
   const safe = Number.isFinite(amount) ? amount : 0;
   const abs = Math.abs(safe);
   const sign = safe < 0 ? '-' : '';
-  if (abs >= 10000000) {
-    return `${sign}₹${(abs / 10000000).toFixed(2)}Cr`;
+  const meta = CURRENCY_META[currencyCode] || CURRENCY_META.INR;
+
+  if (currencyCode === 'INR') {
+    if (abs >= 10000000) return `${sign}${meta.symbol}${(abs / 10000000).toFixed(2)}Cr`;
+    if (abs >= 100000) return `${sign}${meta.symbol}${(abs / 100000).toFixed(2)}L`;
+    if (abs >= 1000) return `${sign}${meta.symbol}${(abs / 1000).toFixed(1)}K`;
+    return `${sign}${meta.symbol}${abs.toFixed(0)}`;
   }
-  if (abs >= 100000) {
-    return `${sign}₹${(abs / 100000).toFixed(2)}L`;
-  }
-  if (abs >= 1000) {
-    return `${sign}₹${(abs / 1000).toFixed(1)}K`;
-  }
-  return `${sign}₹${abs.toFixed(0)}`;
+
+  if (abs >= 1000000000) return `${sign}${meta.symbol}${(abs / 1000000000).toFixed(2)}B`;
+  if (abs >= 1000000) return `${sign}${meta.symbol}${(abs / 1000000).toFixed(2)}M`;
+  if (abs >= 1000) return `${sign}${meta.symbol}${(abs / 1000).toFixed(1)}K`;
+  return `${sign}${meta.symbol}${abs.toFixed(0)}`;
+}
+
+export function formatINR(amount: number, showDecimals = true): string {
+  return formatCurrencyAmount(amount, 'INR', showDecimals);
+}
+
+export function formatCompactINR(amount: number): string {
+  return formatCompactCurrencyAmount(amount, 'INR');
 }
 
 export function formatDateDisplay(isoDate: string): string {

@@ -13,13 +13,13 @@ import {
 } from 'recharts';
 import { ArrowUpRight } from 'lucide-react';
 import type {
+  AmountSegmentationConfig,
   BankAccount,
   Category,
   Entity,
   Transaction,
   TransactionFilterState,
 } from '../types/finance';
-import { isLikelyMerchantName } from '../lib/parser/narrationParser';
 import { resolveTransactionEntity } from '../lib/engine/beneficiaryCore';
 import {
   getTransactionActualExpense,
@@ -34,6 +34,9 @@ import {
   isUncategorizedTx,
 } from '../lib/utils';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
+import { AmountSegmentationAnalytics } from '../components/AmountSegmentationAnalytics';
+import { MoneyFlowAnalyzer } from '../components/MoneyFlowAnalyzer';
+import { SplitActualExpenseCharts } from '../components/SplitActualExpenseCharts';
 
 interface AnalyticsPageProps {
   accounts: BankAccount[];
@@ -41,16 +44,24 @@ interface AnalyticsPageProps {
   categories: Category[];
   entities: Entity[];
   selectedAccountId: string;
+  amountConfig: AmountSegmentationConfig;
+  onSaveAmountConfig: (nextConfig: AmountSegmentationConfig) => void;
   onDrillDown: (partialFilter: Partial<TransactionFilterState>) => void;
 }
 
 export function AnalyticsPage({
+  accounts,
   transactions,
   categories,
   entities,
   selectedAccountId,
+  amountConfig,
+  onSaveAmountConfig,
   onDrillDown,
 }: AnalyticsPageProps) {
+  const [activeView, setActiveView] = useState<'overview' | 'money_flow' | 'amount_segmentation'>(
+    'overview'
+  );
   const [granularity, setGranularity] = useState<'monthly' | 'yearly'>('monthly');
 
   const categoryMap = useMemo(() => new Map(categories.map((c) => [c.id, c])), [categories]);
@@ -117,63 +128,7 @@ export function AnalyticsPage({
     return Array.from(map.values()).sort((a, b) => b.spent - a.spent);
   }, [externalTxs, categoryMap]);
 
-  // 3. Person-wise Cash Flows & Merchant-wise Actual Spending
-  const { personSpending, merchantSpending } = useMemo(() => {
-    const peopleMap = new Map<
-      string,
-      { name: string; entityId?: string; paid: number; received: number; count: number }
-    >();
-    const merchantMap = new Map<
-      string,
-      { name: string; entityId?: string; paid: number; count: number }
-    >();
-
-    for (const tx of externalTxs) {
-      const ent = resolveTransactionEntity(tx, entities, entityMap);
-      const isPerson = ent ? ent.entityType === 'person' : !isLikelyMerchantName(tx.beneficiary);
-      const label = ent?.name || tx.beneficiary || 'Unknown';
-      const key = ent ? `ent:${ent.id}` : label.toLowerCase();
-
-      if (isPerson) {
-        const cur = peopleMap.get(key) || {
-          name: label,
-          entityId: ent?.id,
-          paid: 0,
-          received: 0,
-          count: 0,
-        };
-        cur.paid += tx.debit;
-        cur.received += tx.credit;
-        cur.count += 1;
-        peopleMap.set(key, cur);
-      } else {
-        const exp = getTransactionActualExpense(tx);
-        if (exp > 0) {
-          const cur = merchantMap.get(key) || {
-            name: label,
-            entityId: ent?.id,
-            paid: 0,
-            count: 0,
-          };
-          cur.paid += exp;
-          cur.count += 1;
-          merchantMap.set(key, cur);
-        }
-      }
-    }
-
-    return {
-      personSpending: Array.from(peopleMap.values())
-        .filter((p) => p.paid > 0 || p.received > 0)
-        .sort((a, b) => b.paid - a.paid)
-        .slice(0, 8),
-      merchantSpending: Array.from(merchantMap.values())
-        .sort((a, b) => b.paid - a.paid)
-        .slice(0, 8),
-    };
-  }, [externalTxs, entities, entityMap]);
-
-  // 4. Bank-wise Actual Expenses & Actual Income
+  // 3. Bank-wise Actual Expenses & Actual Income
   const bankSpending = useMemo(() => {
     const map = new Map<
       string,
@@ -234,7 +189,15 @@ export function AnalyticsPage({
     }
   };
 
-  if (externalTxs.length === 0) {
+  const scopedTransactions = useMemo(
+    () =>
+      selectedAccountId === 'all'
+        ? transactions
+        : transactions.filter((tx) => tx.accountId === selectedAccountId),
+    [transactions, selectedAccountId]
+  );
+
+  if (scopedTransactions.length === 0) {
     return (
       <Card>
         <CardContent className="py-16 text-center text-sm text-muted-foreground">
@@ -246,42 +209,105 @@ export function AnalyticsPage({
 
   return (
     <div className="space-y-6">
-      {/* Header & Monthly/Yearly Toggle */}
+      {/* Header, View Switcher & Monthly/Yearly Toggle */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h2 className="font-display text-lg font-semibold text-foreground">
             Interactive Financial Analytics
           </h2>
           <p className="text-sm text-muted-foreground">
-            Click any bar or data point in any chart to drill straight into its underlying transactions.
+            {activeView === 'overview'
+              ? 'Click any bar or data point in any chart to drill straight into its underlying transactions.'
+              : activeView === 'money_flow'
+                ? 'Track Old Funds vs New Funds batches, FIFO or Proportional utilization, cross-account transfers, and bank balance reconciliation.'
+                : 'Analyze transaction volume, count, and debit/credit breakdown across your configurable amount ranges.'}
           </p>
         </div>
-        <div className="inline-flex rounded-md border border-border bg-card p-1">
-          <button
-            type="button"
-            onClick={() => setGranularity('monthly')}
-            className={`rounded px-3 py-1 text-xs font-medium cursor-pointer transition-colors ${
-              granularity === 'monthly'
-                ? 'bg-primary text-primary-foreground'
-                : 'text-muted-foreground hover:text-foreground'
-            }`}
-          >
-            Monthly Trends
-          </button>
-          <button
-            type="button"
-            onClick={() => setGranularity('yearly')}
-            className={`rounded px-3 py-1 text-xs font-medium cursor-pointer transition-colors ${
-              granularity === 'yearly'
-                ? 'bg-primary text-primary-foreground'
-                : 'text-muted-foreground hover:text-foreground'
-            }`}
-          >
-            Yearly Trends
-          </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-md border border-border bg-card p-1">
+            <button
+              type="button"
+              onClick={() => setActiveView('overview')}
+              className={`rounded px-3 py-1 text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                activeView === 'overview'
+                  ? 'bg-primary text-primary-foreground'
+                  : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              Overview &amp; Trends
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveView('money_flow')}
+              className={`rounded px-3 py-1 text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                activeView === 'money_flow'
+                  ? 'bg-primary text-primary-foreground'
+                  : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              Money Flow
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveView('amount_segmentation')}
+              className={`rounded px-3 py-1 text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                activeView === 'amount_segmentation'
+                  ? 'bg-primary text-primary-foreground'
+                  : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              Amount Segmentation
+            </button>
+          </div>
+
+          {activeView === 'overview' && (
+            <div className="inline-flex rounded-md border border-border bg-card p-1">
+              <button
+                type="button"
+                onClick={() => setGranularity('monthly')}
+                className={`rounded px-3 py-1 text-xs font-medium cursor-pointer transition-colors ${
+                  granularity === 'monthly'
+                    ? 'bg-primary text-primary-foreground'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                Monthly Trends
+              </button>
+              <button
+                type="button"
+                onClick={() => setGranularity('yearly')}
+                className={`rounded px-3 py-1 text-xs font-medium cursor-pointer transition-colors ${
+                  granularity === 'yearly'
+                    ? 'bg-primary text-primary-foreground'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                Yearly Trends
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
+      {activeView === 'money_flow' ? (
+        <MoneyFlowAnalyzer
+          accounts={accounts}
+          transactions={transactions}
+          entities={entities}
+          selectedAccountId={selectedAccountId}
+          onDrillDown={onDrillDown}
+        />
+      ) : activeView === 'amount_segmentation' ? (
+        <AmountSegmentationAnalytics
+          transactions={scopedTransactions}
+          categories={categories}
+          entities={entities}
+          amountConfig={amountConfig}
+          onSaveAmountConfig={onSaveAmountConfig}
+          onDrillDown={onDrillDown}
+        />
+      ) : (
+      <>
       {/* Income vs Expenses & Net Cash Flow Trend */}
       <Card>
         <CardHeader>
@@ -503,149 +529,15 @@ export function AnalyticsPage({
         </Card>
       </div>
 
-      {/* Person-wise Spending + Merchant-wise Spending */}
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-        <Card>
-          <CardHeader>
-            <CardTitle>Person-wise Payments &amp; Receipts</CardTitle>
-            <CardDescription>Click any person bar to inspect all transfers with them</CardDescription>
-          </CardHeader>
-          <CardContent>
-            {personSpending.length === 0 ? (
-              <div className="py-10 text-center text-sm text-muted-foreground">
-                No peer/person transfers recorded yet.
-              </div>
-            ) : (
-              <div className="h-64 w-full">
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart
-                    data={personSpending}
-                    layout="vertical"
-                    margin={{ top: 4, right: 16, left: 10, bottom: 4 }}
-                  >
-                    <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" horizontal={false} />
-                    <XAxis
-                      type="number"
-                      tickFormatter={(v) => formatCompactINR(v)}
-                      tick={{ fontSize: 11, fill: 'var(--muted-foreground)' }}
-                      axisLine={false}
-                      tickLine={false}
-                    />
-                    <YAxis
-                      type="category"
-                      dataKey="name"
-                      width={130}
-                      tick={{ fontSize: 12, fill: 'var(--foreground)' }}
-                      axisLine={false}
-                      tickLine={false}
-                    />
-                    <Tooltip
-                      contentStyle={{
-                        backgroundColor: 'var(--card)',
-                        borderColor: 'var(--border)',
-                        borderRadius: '6px',
-                        fontSize: '12px',
-                        color: 'var(--foreground)',
-                      }}
-                      formatter={(val: unknown, name: unknown) => [
-                        formatINR(Number(val)),
-                        String(name) === 'paid' ? 'Paid' : 'Received',
-                      ]}
-                    />
-                    <Bar
-                      dataKey="paid"
-                      fill="#0284c7"
-                      radius={[0, 4, 4, 0]}
-                      maxBarSize={18}
-                      className="cursor-pointer"
-                      onClick={(data) => {
-                        const row = data?.payload as { entityId?: string; name?: string } | undefined;
-                        if (row?.entityId) onDrillDown({ entityId: row.entityId });
-                        else if (row?.name) onDrillDown({ search: row.name });
-                      }}
-                    />
-                    <Bar
-                      dataKey="received"
-                      fill="#00a878"
-                      radius={[0, 4, 4, 0]}
-                      maxBarSize={18}
-                      className="cursor-pointer"
-                      onClick={(data) => {
-                        const row = data?.payload as { entityId?: string; name?: string } | undefined;
-                        if (row?.entityId) onDrillDown({ entityId: row.entityId });
-                        else if (row?.name) onDrillDown({ search: row.name });
-                      }}
-                    />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-            )}
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader>
-            <CardTitle>Merchant-wise Spending</CardTitle>
-            <CardDescription>Click any merchant to filter matching expenses</CardDescription>
-          </CardHeader>
-          <CardContent>
-            {merchantSpending.length === 0 ? (
-              <div className="py-10 text-center text-sm text-muted-foreground">
-                No merchant transactions recorded yet.
-              </div>
-            ) : (
-              <div className="h-64 w-full">
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart
-                    data={merchantSpending}
-                    layout="vertical"
-                    margin={{ top: 4, right: 16, left: 10, bottom: 4 }}
-                  >
-                    <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" horizontal={false} />
-                    <XAxis
-                      type="number"
-                      tickFormatter={(v) => formatCompactINR(v)}
-                      tick={{ fontSize: 11, fill: 'var(--muted-foreground)' }}
-                      axisLine={false}
-                      tickLine={false}
-                    />
-                    <YAxis
-                      type="category"
-                      dataKey="name"
-                      width={140}
-                      tick={{ fontSize: 12, fill: 'var(--foreground)' }}
-                      axisLine={false}
-                      tickLine={false}
-                    />
-                    <Tooltip
-                      contentStyle={{
-                        backgroundColor: 'var(--card)',
-                        borderColor: 'var(--border)',
-                        borderRadius: '6px',
-                        fontSize: '12px',
-                        color: 'var(--foreground)',
-                      }}
-                      formatter={(val: unknown) => [formatINR(Number(val)), 'Total Paid']}
-                    />
-                    <Bar
-                      dataKey="paid"
-                      fill="#ea580c"
-                      radius={[0, 4, 4, 0]}
-                      maxBarSize={18}
-                      className="cursor-pointer"
-                      onClick={(data) => {
-                        const row = data?.payload as { entityId?: string; name?: string } | undefined;
-                        if (row?.entityId) onDrillDown({ entityId: row.entityId });
-                        else if (row?.name) onDrillDown({ search: row.name });
-                      }}
-                    />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-            )}
-          </CardContent>
-        </Card>
-      </div>
+      {/* Separate Top 10 Merchants & Top 10 Persons by Actual Expense */}
+      <SplitActualExpenseCharts
+        accounts={accounts}
+        transactions={transactions}
+        entities={entities}
+        selectedAccountId={selectedAccountId}
+        onDrillDown={onDrillDown}
+        showInternalFilters
+      />
 
       {/* Highest Transactions & Uncategorized Transactions */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
@@ -733,6 +625,8 @@ export function AnalyticsPage({
           </CardContent>
         </Card>
       </div>
+      </>
+      )}
     </div>
   );
 }

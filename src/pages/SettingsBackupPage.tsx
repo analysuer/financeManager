@@ -5,6 +5,7 @@ import {
   FileSpreadsheet,
   RotateCcw,
   ShieldCheck,
+  SlidersHorizontal,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -16,6 +17,7 @@ import {
 } from '../db/database';
 import { loadDemoDataset } from '../db/demoData';
 import type {
+  AmountSegmentationConfig,
   BankAccount,
   BankLensBackup,
   CategorizationRule,
@@ -35,6 +37,7 @@ import { formatDateDisplay } from '../lib/utils';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
 import { Button } from '../components/ui/button';
 import { PWAInstallButton } from '../components/PWAControls';
+import { AmountRangeManager } from '../components/AmountRangeManager';
 import {
   Dialog,
   DialogContent,
@@ -54,6 +57,8 @@ interface SettingsBackupPageProps {
   loans?: LoanRecord[];
   importBatches: ImportBatch[];
   isDemoMode: boolean;
+  amountConfig: AmountSegmentationConfig;
+  onSaveAmountConfig: (nextConfig: AmountSegmentationConfig) => void;
 }
 
 export function SettingsBackupPage({
@@ -66,6 +71,8 @@ export function SettingsBackupPage({
   loans = [],
   importBatches,
   isDemoMode,
+  amountConfig,
+  onSaveAmountConfig,
 }: SettingsBackupPageProps) {
   const restoreInputRef = useRef<HTMLInputElement>(null);
   const [confirmWipeOpen, setConfirmWipeOpen] = useState(false);
@@ -167,6 +174,22 @@ export function SettingsBackupPage({
               </div>
             ))}
           </div>
+        </CardContent>
+      </Card>
+
+      {/* Configurable Amount-Based Transaction Segmentation Ranges */}
+      <Card>
+        <CardHeader>
+          <div className="flex items-center gap-2">
+            <SlidersHorizontal className="h-4 w-4 text-primary" />
+            <CardTitle>Custom Transaction Amount Ranges</CardTitle>
+          </div>
+          <CardDescription>
+            Configure unlimited amount ranges for automatic transaction size segmentation across All Transactions and Amount Analytics. Saved permanently in local storage and included in JSON backups.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <AmountRangeManager config={amountConfig} onSave={onSaveAmountConfig} />
         </CardContent>
       </Card>
 

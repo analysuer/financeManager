@@ -25,6 +25,7 @@ const PAGE_TITLES: Record<NavPage, string> = {
   categories: 'Categories & Rules',
   people: 'People & Merchants',
   transfers: 'Internal Transfers',
+  money_flow: 'Money Flow & Fund Utilization',
   analytics: 'Analytics',
   settings: 'Backup & Settings',
 };
